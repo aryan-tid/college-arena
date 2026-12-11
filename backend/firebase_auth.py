@@ -45,7 +45,7 @@ class FirebaseTokenVerifier:
             raise ValueError("Missing Firebase ID token.")
 
         if self._admin_app is not None and fb_auth is not None:
-            decoded = fb_auth.verify_id_token(token, app=self._admin_app)
+            decoded = fb_auth.verify_id_token(token, app=self._admin_app, check_revoked=True)
         else:
             if not self.settings.firebase_project_id:
                 raise RuntimeError("Firebase authentication is not configured on the server yet.")
@@ -59,13 +59,22 @@ class FirebaseTokenVerifier:
         if not uid:
             raise ValueError("Invalid Firebase token payload: missing user ID.")
 
+        sign_in_provider = ((decoded.get("firebase") or {}).get("sign_in_provider") or "").strip()
+        if sign_in_provider and sign_in_provider != "google.com":
+            raise PermissionError("Only Google sign-in is allowed for Firebase authentication.")
+
         email = (decoded.get("email") or "").strip().lower()
+        email_verified = bool(decoded.get("email_verified", False))
+        if email and not email_verified:
+            raise PermissionError("A verified Google email address is required to sign in.")
+
         name = (decoded.get("name") or (email.split("@")[0] if email else "Campus Student")).strip()
-        picture = (decoded.get("picture") or "").strip()
+        raw_picture = (decoded.get("picture") or "").strip()
+        picture = raw_picture if raw_picture.lower().startswith("https://") else ""
         return {
             "uid": uid,
             "email": email,
             "name": name,
             "picture": picture,
-            "email_verified": bool(decoded.get("email_verified", False)),
+            "email_verified": email_verified,
         }

@@ -45,16 +45,24 @@ service cloud.firestore {
     }
 
     function isValidNewPrediction(predId, pred) {
+      let market = get(/databases/$(database)/documents/markets/$(pred.marketId)).data;
       return pred.userId == request.auth.uid
         && pred.status == 'LOCKED'
-        && pred.side in ['YES', 'NO']
+        && pred.side is string
+        && pred.side.size() >= 1
+        && pred.side.size() <= 48
+        && pred.side != 'VOID'
+        && (
+          (market.options is list && pred.side in market.options)
+          || (!(market.options is list) && pred.side in ['YES', 'NO'])
+        )
         && pred.stake is number
         && pred.stake >= 10
         && pred.payout == 0
         && pred.netProfit == 0
         && pred.marketId is string
         && exists(/databases/$(database)/documents/markets/$(pred.marketId))
-        && get(/databases/$(database)/documents/markets/$(pred.marketId)).data.status == 'OPEN';
+        && market.status == 'OPEN';
     }
 
     function isValidUserPredictionDebit(userId) {
@@ -80,12 +88,17 @@ service cloud.firestore {
         && isValidNewPrediction(predId, newPred)
         && (
           (
+            request.resource.data.pools is map
+            && request.resource.data.pools[newPred.side] == resource.data.pools.get(newPred.side, 0) + newPred.stake
+          )
+          || (
             newPred.side == 'YES'
             && request.resource.data.yesPool == resource.data.yesPool + newPred.stake
             && request.resource.data.noPool == resource.data.noPool
             && request.resource.data.yesBackers == resource.data.yesBackers + 1
             && request.resource.data.noBackers == resource.data.noBackers
-          ) || (
+          )
+          || (
             newPred.side == 'NO'
             && request.resource.data.noPool == resource.data.noPool + newPred.stake
             && request.resource.data.yesPool == resource.data.yesPool
@@ -101,7 +114,7 @@ service cloud.firestore {
     // or verified operators may adjust balances.
 
     match /users/{userId} {
-      allow read: if isSignedIn();
+      allow read: if isOwner(userId) || isOperator();
 
       allow create: if isOwner(userId)
         && request.resource.data.role == 'student'
@@ -177,7 +190,7 @@ service cloud.firestore {
         && request.resource.data.status == 'OPEN'
         && request.resource.data.outcome == resource.data.outcome
         && request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['yesPool', 'noPool', 'yesBackers', 'noBackers', 'lastPredictionId', 'updatedAt'])
+          .hasOnly(['yesPool', 'noPool', 'pools', 'yesBackers', 'noBackers', 'lastPredictionId', 'updatedAt'])
         && isValidMarketPredictionIncrement(marketId)
       );
 
@@ -190,7 +203,7 @@ service cloud.firestore {
     // Operators have full override rights for settlement, voiding, and settlement rollback.
 
     match /predictions/{predId} {
-      allow read: if isSignedIn();
+      allow read: if isOperator() || (isSignedIn() && resource.data.userId == request.auth.uid);
 
       allow create: if isSignedIn()
         && isValidNewPrediction(predId, request.resource.data)
@@ -226,6 +239,7 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/predictions/$(request.resource.data.predictionId))
             && getAfter(/databases/$(database)/documents/predictions/$(request.resource.data.predictionId)).data.userId == request.auth.uid
             && request.resource.data.amount == -getAfter(/databases/$(database)/documents/predictions/$(request.resource.data.predictionId)).data.stake
+            && request.resource.data.balanceAfter == getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.points
           )
         )
       );

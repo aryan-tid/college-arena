@@ -2,7 +2,7 @@
 <html lang="en" data-theme="paper">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="robots" content="noindex, nofollow" />
   <title>CampusArena · Operator Console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -25,7 +25,11 @@
       </div>
     </header>
 
-    <main id="adminMain"></main>
+    <main id="adminMain">
+      <div class="loading-shell" aria-busy="true">
+        <div class="skeleton-block" style="height:220px;max-width:400px;margin:32px auto;border-radius:16px"></div>
+      </div>
+    </main>
   </div>
 
   <div id="modalRoot"></div>

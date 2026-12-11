@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import secrets
 import sqlite3
 import threading
@@ -18,6 +19,7 @@ from backend.config import Settings
 
 STARTING_POINTS = 1000.0
 MIN_STAKE = 10.0
+_HANDLE_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
 SUPPORTED_SPORTS = [
     "Cricket",
     "Football",
@@ -98,33 +100,61 @@ class CampusArenaStore:
     def __init__(self, settings: Settings, db_path: str | None = None, seed_demo: bool = True) -> None:
         self.settings = settings
         self.db_path = db_path or settings.db_path
+        self.seed_demo_enabled = seed_demo
         self.db_lock = threading.RLock()
         self.broadcaster = EventBroadcaster()
         self._init_schema()
-        if seed_demo:
-            self._seed_initial_data()
+        self._seed_initial_data()
 
-    def create_token(self, user_id: str, role: str) -> str:
+    def create_token(self, user_id: str, role: str, token_version: int = 1) -> str:
         exp = int(time.time()) + 60 * 60 * 24 * 7
-        payload = f"{user_id}|{role}|{exp}"
+        payload = f"{user_id}|{role}|{token_version}|{exp}"
         sig = hmac.new(self.settings.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{payload}|{sig}"
 
     def verify_token(self, token: str) -> tuple[str, str] | None:
         try:
             parts = token.split("|")
-            if len(parts) != 4:
+            if len(parts) != 5:
                 return None
-            user_id, role, exp_s, sig = parts
+            user_id, role, ver_s, exp_s, sig = parts
             if int(exp_s) < int(time.time()):
                 return None
-            payload = f"{user_id}|{role}|{exp_s}"
+            payload = f"{user_id}|{role}|{ver_s}|{exp_s}"
             expected = hmac.new(self.settings.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(sig, expected):
+                return None
+            ver = int(ver_s)
+            with self.db_lock:
+                conn = self._connect()
+                try:
+                    row = conn.execute(
+                        "SELECT role, token_version FROM users WHERE id = ?",
+                        (user_id,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if not row or row["role"] != role or int(row["token_version"]) != ver:
                 return None
             return user_id, role
         except Exception:
             return None
+
+    def revoke_user_tokens(self, user_id: str) -> None:
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+                    (user_id,),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
@@ -157,7 +187,14 @@ class CampusArenaStore:
                         wins_count INTEGER NOT NULL DEFAULT 0,
                         current_streak INTEGER NOT NULL DEFAULT 0,
                         best_streak INTEGER NOT NULL DEFAULT 0,
+                        token_version INTEGER NOT NULL DEFAULT 1,
+                        is_test_user INTEGER NOT NULL DEFAULT 0,
                         created_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS app_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
                     );
 
                     CREATE TABLE IF NOT EXISTS matches (
@@ -253,6 +290,12 @@ class CampusArenaStore:
 
     def _migrate_mcq_schema(self, conn: sqlite3.Connection) -> None:
         """Upgrade existing databases cleanly to support MCQ options & pools."""
+        user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "token_version" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+        if "is_test_user" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_test_user INTEGER NOT NULL DEFAULT 0")
+
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(markets)").fetchall()}
         if "options_json" not in cols:
             conn.execute("ALTER TABLE markets ADD COLUMN options_json TEXT NOT NULL DEFAULT '[\"YES\", \"NO\"]'")
@@ -308,7 +351,7 @@ class CampusArenaStore:
             try:
                 now = utc_now()
                 op_row = conn.execute(
-                    "SELECT id FROM users WHERE handle = ?", (self.settings.operator_handle,)
+                    "SELECT id, password_hash FROM users WHERE handle = ?", (self.settings.operator_handle,)
                 ).fetchone()
                 if not op_row:
                     op_id = "usr_operator_1"
@@ -345,15 +388,25 @@ class CampusArenaStore:
                             now,
                         ),
                     )
-                else:
-                    # Sync operator password hash with .env on startup
+                elif not verify_password(self.settings.operator_password, op_row["password_hash"]):
+                    # Sync operator password hash with .env when password changed and invalidate old tokens
                     conn.execute(
-                        "UPDATE users SET password_hash = ? WHERE id = ?",
+                        "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?",
                         (hash_password(self.settings.operator_password), op_row["id"]),
                     )
 
+                if not self.seed_demo_enabled:
+                    return
+                seeded_meta = conn.execute(
+                    "SELECT value FROM app_meta WHERE key = 'demo_seeded'"
+                ).fetchone()
+                if seeded_meta and seeded_meta["value"] == "1":
+                    return
                 existing_matches = conn.execute("SELECT COUNT(*) AS c FROM matches").fetchone()["c"]
                 if existing_matches > 0:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')"
+                    )
                     return
 
                 sample_students = [
@@ -364,7 +417,7 @@ class CampusArenaStore:
                     ("usr_stu_karthik", "23ee062", "Karthik Nair", "Shivalik House", "Volleyball", "demo123"),
                 ]
                 for uid, handle, name, house, fav, pwd in sample_students:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         INSERT OR IGNORE INTO users (
                             id, handle, display_name, house, favorite_sport, role,
@@ -373,20 +426,21 @@ class CampusArenaStore:
                         """,
                         (uid, handle, name, house, fav, hash_password(pwd), STARTING_POINTS, now),
                     )
-                    conn.execute(
-                        """
-                        INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
-                        VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, 'system', ?)
-                        """,
-                        (
-                            f"led_{secrets.token_hex(6)}",
-                            uid,
-                            STARTING_POINTS,
-                            STARTING_POINTS,
-                            "Welcome campus allocation (1,000 free pts)",
-                            now,
-                        ),
-                    )
+                    if cur.rowcount > 0:
+                        conn.execute(
+                            """
+                            INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
+                            VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, 'system', ?)
+                            """,
+                            (
+                                f"led_{secrets.token_hex(6)}",
+                                uid,
+                                STARTING_POINTS,
+                                STARTING_POINTS,
+                                "Welcome campus allocation (1,000 free pts)",
+                                now,
+                            ),
+                        )
 
                 matches_seed = [
                     (
@@ -653,6 +707,7 @@ class CampusArenaStore:
                         """,
                         (mid, match_id, sport, question, ctx_note, json.dumps(opts), json.dumps(pools_init), mstatus, now, now),
                     )
+                conn.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('demo_seeded', '1')")
             finally:
                 conn.close()
 
@@ -681,7 +736,7 @@ class CampusArenaStore:
             self.place_prediction("usr_stu_rohit", "mkt_tt_settled", "NO", 100)
             self.settle_market("usr_operator_1", "mkt_tt_settled", "YES", "Official scorecard 3-2 (11-9 in 5th)")
 
-    def _serialize_user(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _serialize_user(self, row: sqlite3.Row, settled_count: int | None = None) -> dict[str, Any]:
         return {
             "id": row["id"],
             "handle": row["handle"],
@@ -695,10 +750,27 @@ class CampusArenaStore:
             "total_staked": round_pts(row["total_staked"]),
             "total_won": round_pts(row["total_won"]),
             "predictions_count": row["predictions_count"],
+            "settled_predictions_count": settled_count if settled_count is not None else row["predictions_count"],
             "wins_count": row["wins_count"],
             "current_streak": row["current_streak"],
             "best_streak": row["best_streak"],
+            "is_test_user": bool(row["is_test_user"]) if "is_test_user" in row.keys() else False,
             "created_at": row["created_at"],
+        }
+
+    def _serialize_public_user(self, row: sqlite3.Row, settled_count: int | None = None) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "avatar_url": row["avatar_url"] or "",
+            "display_name": row["display_name"],
+            "house": row["house"],
+            "favorite_sport": row["favorite_sport"],
+            "points": round_pts(row["points"]),
+            "predictions_count": row["predictions_count"],
+            "settled_predictions_count": settled_count if settled_count is not None else row["predictions_count"],
+            "wins_count": row["wins_count"],
+            "current_streak": row["current_streak"],
+            "best_streak": row["best_streak"],
         }
 
     def _serialize_match(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -791,8 +863,8 @@ class CampusArenaStore:
             )
 
         is_binary_yn = [o.upper() for o in opt_labels] == ["YES", "NO"]
-        yp = pools.get("YES", round_pts(row["yes_pool"])) if is_binary_yn else (options_detail[0]["pool"] if options_detail else 0.0)
-        np_ = pools.get("NO", round_pts(row["no_pool"])) if is_binary_yn else (options_detail[1]["pool"] if len(options_detail) > 1 else 0.0)
+        yp = options_detail[0]["pool"] if options_detail else 0.0
+        np_ = options_detail[1]["pool"] if len(options_detail) > 1 else 0.0
         yes_pct = options_detail[0]["pct"] if options_detail else 50.0
         no_pct = options_detail[1]["pct"] if len(options_detail) > 1 else 50.0
         yes_mult = options_detail[0]["multiplier"] if options_detail else None
@@ -855,11 +927,19 @@ class CampusArenaStore:
         )
 
     def upsert_firebase_google_user(
-        self, firebase_uid: str, email: str, display_name: str, avatar_url: str = ""
+        self,
+        firebase_uid: str,
+        email: str,
+        display_name: str,
+        avatar_url: str = "",
+        email_verified: bool = True,
     ) -> dict[str, Any]:
         """Sign in or register a student via verified Firebase Google Auth."""
         email = (email or "").strip().lower()
-        display_name = (display_name or (email.split("@")[0] if email else "Campus Player")).strip()
+        if email and not email_verified:
+            raise PermissionError("A verified email address is required for Firebase sign-in.")
+        avatar_url = avatar_url.strip() if avatar_url and avatar_url.strip().lower().startswith("https://") else ""
+        display_name = (display_name or (email.split("@")[0] if email else "Campus Player")).strip()[:60]
         now = utc_now()
         is_new = False
 
@@ -870,7 +950,7 @@ class CampusArenaStore:
                 row = conn.execute(
                     "SELECT * FROM users WHERE firebase_uid = ?", (firebase_uid,)
                 ).fetchone()
-                if not row and email:
+                if not row and email and email_verified:
                     row = conn.execute(
                         "SELECT * FROM users WHERE email = ? AND role = 'student'", (email,)
                     ).fetchone()
@@ -929,7 +1009,11 @@ class CampusArenaStore:
         user = self._serialize_user(row)
         if is_new:
             self.broadcaster.publish("leaderboard_update", {"user_id": user["id"]})
-        return {"user": user, "token": self.create_token(user["id"], user["role"]), "is_new_user": is_new}
+        return {
+            "user": user,
+            "token": self.create_token(user["id"], user["role"], int(row["token_version"])),
+            "is_new_user": is_new,
+        }
 
     def register_student(
         self,
@@ -940,14 +1024,14 @@ class CampusArenaStore:
         favorite_sport: str = "Cricket",
     ) -> dict[str, Any]:
         handle = handle.strip().lower()
-        display_name = display_name.strip()
-        house = house.strip() or "Campus General"
-        if not handle or len(handle) < 3:
-            raise ValueError("Campus ID / handle must be at least 3 characters.")
-        if not display_name:
-            raise ValueError("Display name is required.")
-        if not password or len(password) < 4:
-            raise ValueError("Password must be at least 4 characters.")
+        display_name = display_name.strip()[:60]
+        house = (house.strip() or "Campus General")[:60]
+        if not _HANDLE_RE.match(handle):
+            raise ValueError("User ID must be 3-32 characters (letters, digits, '.', '_', '-').")
+        if len(display_name) < 2:
+            raise ValueError("Display name must be at least 2 characters.")
+        if not password or len(password) < 8:
+            raise ValueError("Password must be at least 8 characters.")
         if favorite_sport not in SUPPORTED_SPORTS:
             favorite_sport = "Cricket"
 
@@ -959,7 +1043,7 @@ class CampusArenaStore:
                 conn.execute("BEGIN IMMEDIATE")
                 exists = conn.execute("SELECT id FROM users WHERE handle = ?", (handle,)).fetchone()
                 if exists:
-                    raise ValueError("That campus ID / handle is already registered.")
+                    raise ValueError("That User ID is already registered.")
                 conn.execute(
                     """
                     INSERT INTO users (
@@ -993,7 +1077,7 @@ class CampusArenaStore:
 
         user = self._serialize_user(user_row)
         self.broadcaster.publish("leaderboard_update", {"user_id": uid})
-        return {"user": user, "token": self.create_token(uid, "student")}
+        return {"user": user, "token": self.create_token(uid, "student", int(user_row["token_version"]))}
 
     def student_login(self, handle: str, password: str) -> dict[str, Any]:
         handle = handle.strip().lower()
@@ -1006,8 +1090,11 @@ class CampusArenaStore:
             finally:
                 conn.close()
         if not row or not row["password_hash"] or not verify_password(password, row["password_hash"]):
-            raise PermissionError("Invalid campus ID or password.")
-        return {"user": self._serialize_user(row), "token": self.create_token(row["id"], row["role"])}
+            raise PermissionError("Invalid User ID or password.")
+        return {
+            "user": self._serialize_user(row),
+            "token": self.create_token(row["id"], row["role"], int(row["token_version"])),
+        }
 
     def admin_login(self, handle: str, password: str) -> dict[str, Any]:
         handle = handle.strip().lower()
@@ -1021,7 +1108,10 @@ class CampusArenaStore:
                 conn.close()
         if not row or not verify_password(password, row["password_hash"]):
             raise PermissionError("Invalid operator credentials.")
-        return {"user": self._serialize_user(row), "token": self.create_token(row["id"], row["role"])}
+        return {
+            "user": self._serialize_user(row),
+            "token": self.create_token(row["id"], row["role"], int(row["token_version"])),
+        }
 
     def get_user(self, user_id: str) -> dict[str, Any] | None:
         with self.db_lock:
@@ -1048,9 +1138,9 @@ class CampusArenaStore:
                 cur = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
                 if not cur:
                     raise KeyError("User not found.")
-                new_house = house.strip() if (house is not None and house.strip()) else cur["house"]
+                new_house = (house.strip()[:60]) if (house is not None and house.strip()) else cur["house"]
                 new_name = (
-                    display_name.strip() if (display_name is not None and display_name.strip()) else cur["display_name"]
+                    (display_name.strip()[:60]) if (display_name is not None and display_name.strip()) else cur["display_name"]
                 )
                 conn.execute(
                     "UPDATE users SET favorite_sport = ?, house = ?, display_name = ? WHERE id = ?",
@@ -1063,6 +1153,7 @@ class CampusArenaStore:
                 raise
             finally:
                 conn.close()
+        self.broadcaster.publish("leaderboard_update", {"user_id": user_id})
         return self._serialize_user(row)
 
     def get_state_snapshot(self, current_user_id: str | None = None, include_operator: bool = False) -> dict[str, Any]:
@@ -1100,17 +1191,48 @@ class CampusArenaStore:
                         """
                     ).fetchall()
                 ]
+                settled_rows = conn.execute(
+                    """
+                    SELECT user_id, COUNT(*) AS cnt
+                    FROM predictions
+                    WHERE status IN ('WON', 'LOST')
+                    GROUP BY user_id
+                    """
+                ).fetchall()
+                settled_map = {r["user_id"]: int(r["cnt"]) for r in settled_rows}
+
                 leaderboard_rows = conn.execute(
                     """
                     SELECT * FROM users
-                    WHERE role = 'student'
+                    WHERE role = 'student' AND is_test_user = 0
                     ORDER BY points DESC, wins_count DESC, created_at ASC
                     LIMIT 30
                     """
                 ).fetchall()
-                leaderboard = [self._serialize_user(r) for r in leaderboard_rows]
+                leaderboard = [
+                    self._serialize_public_user(r, settled_map.get(r["id"], 0))
+                    for r in leaderboard_rows
+                ]
+                house_rows = conn.execute(
+                    """
+                    SELECT house, ROUND(SUM(points), 2) AS points, COUNT(*) AS count
+                    FROM users
+                    WHERE role = 'student' AND is_test_user = 0
+                    GROUP BY house
+                    ORDER BY points DESC, count DESC, house ASC
+                    """
+                ).fetchall()
+                house_standings = [
+                    {
+                        "house": r["house"],
+                        "points": round_pts(r["points"] or 0.0),
+                        "count": int(r["count"]),
+                    }
+                    for r in house_rows
+                ]
 
                 user_data = None
+                user_rank: int | None = None
                 user_predictions: list[dict[str, Any]] = []
                 user_ledger: list[dict[str, Any]] = []
                 operator_data: dict[str, Any] | None = None
@@ -1118,11 +1240,33 @@ class CampusArenaStore:
                 if current_user_id:
                     urow = conn.execute("SELECT * FROM users WHERE id = ?", (current_user_id,)).fetchone()
                     if urow:
-                        user_data = self._serialize_user(urow)
+                        user_data = self._serialize_user(urow, settled_map.get(urow["id"], 0))
+                        if urow["role"] == "student" and not urow["is_test_user"]:
+                            rank_row = conn.execute(
+                                """
+                                SELECT 1 + COUNT(*) AS rk
+                                FROM users
+                                WHERE role = 'student' AND is_test_user = 0
+                                  AND (
+                                    points > ?
+                                    OR (points = ? AND wins_count > ?)
+                                    OR (points = ? AND wins_count = ? AND created_at < ?)
+                                  )
+                                """,
+                                (
+                                    urow["points"],
+                                    urow["points"],
+                                    urow["wins_count"],
+                                    urow["points"],
+                                    urow["wins_count"],
+                                    urow["created_at"],
+                                ),
+                            ).fetchone()
+                            user_rank = int(rank_row["rk"]) if rank_row else None
                         pred_rows = conn.execute(
                             """
                             SELECT p.*, m.question, m.sport, m.status AS market_status,
-                                   m.yes_pool, m.no_pool, m.outcome
+                                   m.yes_pool, m.no_pool, m.outcome, m.options_json
                             FROM predictions p
                             JOIN markets m ON m.id = p.market_id
                             WHERE p.user_id = ?
@@ -1131,6 +1275,10 @@ class CampusArenaStore:
                             (current_user_id,),
                         ).fetchall()
                         for p in pred_rows:
+                            try:
+                                m_opts = json.loads(p["options_json"] or '["YES", "NO"]')
+                            except json.JSONDecodeError:
+                                m_opts = ["YES", "NO"]
                             user_predictions.append(
                                 {
                                     "id": p["id"],
@@ -1139,6 +1287,7 @@ class CampusArenaStore:
                                     "sport": p["sport"],
                                     "market_status": p["market_status"],
                                     "market_outcome": p["outcome"],
+                                    "is_binary_yes_no": [o.upper() for o in m_opts] == ["YES", "NO"],
                                     "yes_pool": round_pts(p["yes_pool"]),
                                     "no_pool": round_pts(p["no_pool"]),
                                     "side": p["side"],
@@ -1165,7 +1314,7 @@ class CampusArenaStore:
                                 dict(r)
                                 for r in conn.execute(
                                     """
-                                    SELECT p.*, u.display_name, u.handle, m.question, m.sport
+                                    SELECT p.*, u.display_name, u.handle, u.is_test_user, m.question, m.sport
                                     FROM predictions p
                                     JOIN users u ON u.id = p.user_id
                                     JOIN markets m ON m.id = p.market_id
@@ -1193,7 +1342,9 @@ class CampusArenaStore:
             "matches": matches,
             "markets": markets,
             "leaderboard": leaderboard,
+            "house_standings": house_standings,
             "user": user_data,
+            "user_rank": user_rank,
             "user_predictions": user_predictions,
             "user_ledger": user_ledger,
             "server_time": utc_now(),
@@ -1223,6 +1374,8 @@ class CampusArenaStore:
                 user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
                 if not user:
                     raise KeyError("User not found.")
+                if user["role"] != "student":
+                    raise PermissionError("Only student accounts can place predictions.")
                 market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
                 if not market:
                     raise KeyError("Market not found.")
@@ -1394,6 +1547,12 @@ class CampusArenaStore:
                 else:
                     stats_json = existing["player_stats_json"]
 
+                new_title = str(data["title"]).strip() if data.get("title") is not None else existing["title"]
+                new_team_a = str(data["team_a"]).strip() if data.get("team_a") is not None else existing["team_a"]
+                new_team_b = str(data["team_b"]).strip() if data.get("team_b") is not None else existing["team_b"]
+                if not new_title or not new_team_a or not new_team_b:
+                    raise ValueError("Title, Team A, and Team B cannot be empty.")
+
                 conn.execute(
                     """
                     UPDATE matches
@@ -1405,9 +1564,9 @@ class CampusArenaStore:
                     """,
                     (
                         sport,
-                        str(data.get("title") or existing["title"]).strip(),
-                        str(data.get("team_a") or existing["team_a"]).strip(),
-                        str(data.get("team_b") or existing["team_b"]).strip(),
+                        new_title,
+                        new_team_a,
+                        new_team_b,
                         str(data["score_a"]) if data.get("score_a") is not None else existing["score_a"],
                         str(data["score_b"]) if data.get("score_b") is not None else existing["score_b"],
                         status,
@@ -1563,6 +1722,8 @@ class CampusArenaStore:
                 market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
                 if not market:
                     raise KeyError("Market not found.")
+                if market["status"] in ("SETTLED", "VOIDED"):
+                    raise ValueError("Cannot edit a settled or voided market. Reverse settlement first.")
 
                 cur_opts = json.loads(market["options_json"] or '["YES", "NO"]')
                 cur_pools = json.loads(market["pools_json"] or "{}")
@@ -1571,12 +1732,26 @@ class CampusArenaStore:
 
                 if options is not None:
                     new_opts = self._normalize_options(options)
+                    new_opts_by_lower = {o.lower(): o for o in new_opts}
+                    cur_pools_by_lower = {k.lower(): round_pts(v) for k, v in cur_pools.items()}
+
                     for old_opt in cur_opts:
-                        if round_pts(cur_pools.get(old_opt, 0.0)) > 0 and old_opt not in new_opts:
+                        old_pool = round_pts(cur_pools_by_lower.get(old_opt.lower(), 0.0))
+                        if old_pool > 0 and old_opt.lower() not in new_opts_by_lower:
                             raise ValueError(f"Cannot remove '{old_opt}' because predictions are already locked on it.")
-                    new_pools = {opt: round_pts(cur_pools.get(opt, 0.0)) for opt in new_opts}
-                    new_yes = round_pts(new_pools.get("YES", new_pools.get(new_opts[0], 0.0)))
-                    new_no = round_pts(new_pools.get("NO", new_pools.get(new_opts[1], 0.0)))
+
+                    # Sync prediction side labels if only casing changed (e.g. "YES" -> "Yes")
+                    for old_opt in cur_opts:
+                        canonical_new = new_opts_by_lower.get(old_opt.lower())
+                        if canonical_new and canonical_new != old_opt:
+                            conn.execute(
+                                "UPDATE predictions SET side = ? WHERE market_id = ? AND side = ?",
+                                (canonical_new, market_id, old_opt),
+                            )
+
+                    new_pools = {opt: round_pts(cur_pools_by_lower.get(opt.lower(), 0.0)) for opt in new_opts}
+                    new_yes = round_pts(new_pools.get(new_opts_by_lower.get("yes", new_opts[0]), new_pools[new_opts[0]]))
+                    new_no = round_pts(new_pools.get(new_opts_by_lower.get("no", new_opts[1]), new_pools[new_opts[1]]))
                     conn.execute(
                         """
                         UPDATE markets
@@ -1601,6 +1776,30 @@ class CampusArenaStore:
                 conn.close()
         self.broadcaster.publish("market_update", {"market_id": market_id})
         return self._serialize_market(row)
+
+    @staticmethod
+    def _recompute_user_streaks(conn: sqlite3.Connection, user_id: str) -> None:
+        rows = conn.execute(
+            """
+            SELECT status FROM predictions
+            WHERE user_id = ? AND status IN ('WON', 'LOST')
+            ORDER BY settled_at ASC, locked_at ASC, id ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        cur_streak = 0
+        best_streak = 0
+        for r in rows:
+            if r["status"] == "WON":
+                cur_streak += 1
+                if cur_streak > best_streak:
+                    best_streak = cur_streak
+            else:
+                cur_streak = 0
+        conn.execute(
+            "UPDATE users SET current_streak = ?, best_streak = ? WHERE id = ?",
+            (cur_streak, best_streak, user_id),
+        )
 
     def settle_market(self, actor_id: str, market_id: str, outcome: str, note: str = "") -> dict[str, Any]:
         raw_outcome = (outcome or "").strip()
@@ -1630,7 +1829,7 @@ class CampusArenaStore:
                         raise ValueError(f"Outcome must be VOID or one of: {', '.join(opt_labels)}.")
 
                 preds = conn.execute(
-                    "SELECT * FROM predictions WHERE market_id = ? AND status = 'LOCKED' ORDER BY locked_at ASC",
+                    "SELECT * FROM predictions WHERE market_id = ? AND status = 'LOCKED' ORDER BY locked_at ASC, id ASC",
                     (market_id,),
                 ).fetchall()
 
@@ -1720,13 +1919,37 @@ class CampusArenaStore:
                     else:
                         settlement_mode = "MODEL_B_SPLIT"
                         settlement_note = note.strip() or f"Settled {outcome_val} · 100% losing pool split proportionally"
+
+                        # Exact integer-cent proportional split (zero rounding dust)
+                        win_cents = int(round(total_win_pool * 100))
+                        lose_cents = int(round(total_lose_pool * 100))
+                        payout_by_pred: dict[str, float] = {}
+                        win_shares: list[tuple[int, int, str, int, int]] = []
+                        profit_sum_c = 0
+                        for idx, p in enumerate(preds):
+                            if p["side"] == outcome_val:
+                                stake_c = int(round(round_pts(p["stake"]) * 100))
+                                numer = stake_c * lose_cents
+                                base_profit_c = numer // win_cents
+                                rem_numer = numer % win_cents
+                                profit_sum_c += base_profit_c
+                                win_shares.append((rem_numer, idx, p["id"], stake_c, base_profit_c))
+
+                        leftover_c = lose_cents - profit_sum_c
+                        win_shares.sort(key=lambda item: (-item[0], item[1]))
+                        for rank, (_rem, _idx, pid, stake_c, base_profit_c) in enumerate(win_shares):
+                            extra_c = 1 if rank < leftover_c else 0
+                            payout_by_pred[pid] = round_pts((stake_c + base_profit_c + extra_c) / 100.0)
+
+                        affected_users: set[str] = set()
                         for p in preds:
                             stake = round_pts(p["stake"])
+                            affected_users.add(p["user_id"])
                             u = conn.execute("SELECT * FROM users WHERE id = ?", (p["user_id"],)).fetchone()
                             prev_streak = u["current_streak"]
                             prev_best = u["best_streak"]
                             if p["side"] == outcome_val:
-                                payout = round_pts(stake + ((stake / total_win_pool) * total_lose_pool))
+                                payout = payout_by_pred[p["id"]]
                                 net_profit = round_pts(payout - stake)
                                 new_bal = round_pts(u["points"] + payout)
                                 new_streak = prev_streak + 1
@@ -1780,6 +2003,8 @@ class CampusArenaStore:
                                     """,
                                     (-stake, prev_streak, prev_best, now, p["id"]),
                                 )
+                        for uid in affected_users:
+                            self._recompute_user_streaks(conn, uid)
 
                     conn.execute(
                         """
@@ -1813,12 +2038,21 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
-        self.broadcaster.publish("market_update", {"market_id": market_id, "settled": True})
+        self.broadcaster.publish(
+            "market_update",
+            {
+                "market_id": market_id,
+                "settled": True,
+                "outcome": outcome_val,
+                "question": row["question"],
+            },
+        )
         return self._serialize_market(row)
 
     def reverse_settlement(self, actor_id: str, market_id: str, reopen: bool = False, reason: str = "") -> dict[str, Any]:
         now = utc_now()
         reason = reason.strip() or "Operator reversed mistaken settlement"
+        negative_balance_users: list[dict[str, Any]] = []
         with self.db_lock:
             conn = self._connect()
             try:
@@ -1839,7 +2073,7 @@ class CampusArenaStore:
                         """
                         SELECT * FROM ledger
                         WHERE batch_id = ? AND tx_type IN ('SETTLEMENT_PAYOUT', 'UNOPPOSED_REFUND', 'VOID_REFUND')
-                        ORDER BY created_at DESC
+                        ORDER BY created_at DESC, id DESC
                         """,
                         (batch_id,),
                     ).fetchall()
@@ -1860,6 +2094,15 @@ class CampusArenaStore:
                             "UPDATE users SET points = ?, total_won = ?, wins_count = ? WHERE id = ?",
                             (new_bal, new_won, new_wins, lrow["user_id"]),
                         )
+                        if new_bal < 0:
+                            negative_balance_users.append(
+                                {
+                                    "user_id": u["id"],
+                                    "handle": u["handle"],
+                                    "display_name": u["display_name"],
+                                    "balance": new_bal,
+                                }
+                            )
                         conn.execute(
                             """
                             INSERT INTO ledger (
@@ -1883,13 +2126,8 @@ class CampusArenaStore:
                         rolled_back_total = round_pts(rolled_back_total + amount)
                         rolled_back_count += 1
 
-                preds = conn.execute("SELECT * FROM predictions WHERE market_id = ?", (market_id,)).fetchall()
-                for p in preds:
-                    if p["status"] in ("WON", "LOST"):
-                        conn.execute(
-                            "UPDATE users SET current_streak = ?, best_streak = ? WHERE id = ?",
-                            (p["prev_streak"], p["prev_best_streak"], p["user_id"]),
-                        )
+                preds = conn.execute("SELECT user_id FROM predictions WHERE market_id = ?", (market_id,)).fetchall()
+                affected_users = {p["user_id"] for p in preds}
                 conn.execute(
                     """
                     UPDATE predictions
@@ -1898,6 +2136,8 @@ class CampusArenaStore:
                     """,
                     (market_id,),
                 )
+                for uid in affected_users:
+                    self._recompute_user_streaks(conn, uid)
 
                 target_status = "OPEN" if reopen else "LOCKED"
                 conn.execute(
@@ -1909,21 +2149,18 @@ class CampusArenaStore:
                     """,
                     (target_status, f"Reversed ({reason})", now, market_id),
                 )
-                self._log_audit(
-                    conn,
-                    actor_id,
-                    "REVERSE_SETTLEMENT",
-                    "market",
-                    market_id,
-                    {
-                        "previous_outcome": market["outcome"],
-                        "batch_id": batch_id,
-                        "reopened": reopen,
-                        "rolled_back_count": rolled_back_count,
-                        "rolled_back_total": rolled_back_total,
-                        "reason": reason,
-                    },
-                )
+                audit_details: dict[str, Any] = {
+                    "previous_outcome": market["outcome"],
+                    "batch_id": batch_id,
+                    "reopened": reopen,
+                    "rolled_back_count": rolled_back_count,
+                    "rolled_back_total": rolled_back_total,
+                    "reason": reason,
+                }
+                if negative_balance_users:
+                    audit_details["warning"] = "One or more users entered a negative balance after rollback."
+                    audit_details["negative_balance_users"] = negative_balance_users
+                self._log_audit(conn, actor_id, "REVERSE_SETTLEMENT", "market", market_id, audit_details)
                 row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
                 conn.execute("COMMIT")
             except Exception:
@@ -1933,7 +2170,17 @@ class CampusArenaStore:
                 conn.close()
 
         self.broadcaster.publish("market_update", {"market_id": market_id, "reversed": True})
-        return self._serialize_market(row)
+        return {
+            "market": self._serialize_market(row),
+            "negative_balance_users": negative_balance_users,
+            "warnings": (
+                [
+                    f"{len(negative_balance_users)} user(s) now have a negative balance after rollback."
+                ]
+                if negative_balance_users
+                else []
+            ),
+        }
 
     def adjust_user_balance(self, actor_id: str, target_user_id: str, delta_raw: float | int, reason: str) -> dict[str, Any]:
         try:
@@ -1993,3 +2240,120 @@ class CampusArenaStore:
 
         self.broadcaster.publish("leaderboard_update", {"user_id": target_user_id})
         return self._serialize_user(updated)
+
+    def set_user_test_status(self, actor_id: str, target_user_id: str, is_test_user: bool) -> dict[str, Any]:
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                u = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+                if not u:
+                    raise KeyError("Target user not found.")
+                if u["role"] != "student":
+                    raise ValueError("Only student accounts can be marked as test users.")
+                flag = 1 if is_test_user else 0
+                conn.execute("UPDATE users SET is_test_user = ? WHERE id = ?", (flag, target_user_id))
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "SET_TEST_USER",
+                    "user",
+                    target_user_id,
+                    {"handle": u["handle"], "is_test_user": bool(flag)},
+                )
+                updated = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("leaderboard_update", {"user_id": target_user_id})
+        return self._serialize_user(updated)
+
+    def delete_user(self, actor_id: str, target_user_id: str) -> dict[str, Any]:
+        now = utc_now()
+        affected_markets: list[str] = []
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                if target_user_id == actor_id:
+                    raise ValueError("You cannot delete your own operator account.")
+                u = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+                if not u:
+                    raise KeyError("Target user not found.")
+                if u["role"] == "operator":
+                    raise ValueError("Operator accounts cannot be deleted.")
+
+                pred_markets = conn.execute(
+                    "SELECT DISTINCT market_id FROM predictions WHERE user_id = ?",
+                    (target_user_id,),
+                ).fetchall()
+                affected_markets = [r["market_id"] for r in pred_markets]
+                deleted_preds = conn.execute(
+                    "SELECT COUNT(*) AS c FROM predictions WHERE user_id = ?",
+                    (target_user_id,),
+                ).fetchone()["c"]
+
+                conn.execute("DELETE FROM users WHERE id = ?", (target_user_id,))
+
+                for mid in affected_markets:
+                    mrow = conn.execute("SELECT * FROM markets WHERE id = ?", (mid,)).fetchone()
+                    if not mrow:
+                        continue
+                    try:
+                        opt_labels = json.loads(mrow["options_json"] or '["YES", "NO"]')
+                    except json.JSONDecodeError:
+                        opt_labels = ["YES", "NO"]
+                    sum_rows = conn.execute(
+                        "SELECT side, SUM(stake) AS total FROM predictions WHERE market_id = ? GROUP BY side",
+                        (mid,),
+                    ).fetchall()
+                    sum_by_lower = {r["side"].lower(): round_pts(r["total"] or 0.0) for r in sum_rows}
+                    new_pools = {lbl: round_pts(sum_by_lower.get(lbl.lower(), 0.0)) for lbl in opt_labels}
+                    opts_by_lower = {lbl.lower(): lbl for lbl in opt_labels}
+                    new_yes = round_pts(new_pools.get(opts_by_lower.get("yes", opt_labels[0]), new_pools[opt_labels[0]]))
+                    new_no = round_pts(
+                        new_pools.get(
+                            opts_by_lower.get("no", opt_labels[1] if len(opt_labels) > 1 else opt_labels[0]),
+                            new_pools[opt_labels[1]] if len(opt_labels) > 1 else 0.0,
+                        )
+                    )
+                    conn.execute(
+                        "UPDATE markets SET yes_pool = ?, no_pool = ?, pools_json = ?, updated_at = ? WHERE id = ?",
+                        (new_yes, new_no, json.dumps(new_pools), now, mid),
+                    )
+
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "DELETE_USER",
+                    "user",
+                    target_user_id,
+                    {
+                        "handle": u["handle"],
+                        "display_name": u["display_name"],
+                        "is_test_user": bool(u["is_test_user"]),
+                        "points": round_pts(u["points"]),
+                        "deleted_predictions_count": int(deleted_preds),
+                        "affected_markets": affected_markets,
+                    },
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("leaderboard_update", {"deleted_user_id": target_user_id})
+        for mid in affected_markets:
+            self.broadcaster.publish("market_update", {"market_id": mid})
+        return {
+            "deleted_user_id": target_user_id,
+            "affected_markets": affected_markets,
+        }

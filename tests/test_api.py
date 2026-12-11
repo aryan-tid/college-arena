@@ -51,6 +51,14 @@ def fake_firebase_verifier(token: str) -> dict:
             "picture": "",
             "email_verified": True,
         }
+    if token == "unverified-email-token":
+        return {
+            "uid": "fb_uid_attacker",
+            "email": "priya.nair@adityalabs.online",
+            "name": "Spoofed",
+            "picture": "javascript:alert(1)",
+            "email_verified": False,
+        }
     raise ValueError("Invalid Firebase token")
 
 
@@ -308,6 +316,373 @@ class CampusArenaFastApiTests(unittest.TestCase):
         r_app_js = self.client.get("/static/app.js")
         self.assertEqual(r_app_js.status_code, 200)
         self.assertIn("popstate", r_app_js.text)
+
+    def test_security_hardening_tokens_pii_headers_and_rate_limit(self) -> None:
+        # 1. Security headers present and CSP has no unsafe-inline scripts
+        r_home = self.client.get("/")
+        self.assertEqual(r_home.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(r_home.headers.get("x-content-type-options"), "nosniff")
+        csp = r_home.headers.get("content-security-policy", "")
+        self.assertIn("script-src 'self'", csp)
+        self.assertNotIn("'unsafe-inline' https://www.gstatic.com", csp)
+
+        # 2. Zero inline event handlers in HTML/JS
+        for path in ("/", "/admin", "/static/app.js", "/static/admin.js"):
+            txt = self.client.get(path).text
+            self.assertNotIn("onclick=", txt)
+            self.assertNotIn("oninput=", txt)
+            self.assertNotIn("onsubmit=", txt)
+
+        # 3. Unauthenticated /api/state hides email PII on leaderboard
+        priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
+        public_state = self.client.get("/api/state").json()
+        self.assertTrue(len(public_state["leaderboard"]) > 0)
+        for row in public_state["leaderboard"]:
+            self.assertNotIn("email", row)
+            self.assertNotIn("handle", row)
+
+        # 4. Unverified email Firebase token cannot link or sign in
+        bad_fb = self.client.post("/api/auth/firebase", json={"id_token": "unverified-email-token"})
+        self.assertEqual(bad_fb.status_code, 403)
+
+        # 5. Query-string ?token= is ignored/rejected on authenticated endpoints
+        tok = priya["token"]
+        r_q = self.client.patch(
+            f"/api/me/preferences?token={tok}",
+            json={"favorite_sport": "Chess"},
+        )
+        self.assertEqual(r_q.status_code, 401)
+
+        # 6. Logout revokes active token via token_version
+        r_out = self.client.post("/api/auth/logout", headers={"Authorization": f"Bearer {tok}"})
+        self.assertEqual(r_out.status_code, 200)
+        r_after = self.client.post(
+            "/api/predictions",
+            json={"market_id": "mkt_cric_chase", "side": "YES", "stake": 20},
+            headers={"Authorization": f"Bearer {tok}"},
+        )
+        self.assertEqual(r_after.status_code, 401)
+
+        # 7. Operator cannot place predictions on student pools
+        op = self.client.post(
+            "/api/admin/login",
+            json={"handle": "operator", "password": "TestOpPassword#99"},
+        ).json()
+        op_h = {"Authorization": f"Bearer {op['token']}"}
+        r_op_bet = self.client.post(
+            "/api/predictions",
+            json={"market_id": "mkt_cric_chase", "side": "YES", "stake": 20},
+            headers=op_h,
+        )
+        self.assertEqual(r_op_bet.status_code, 403)
+
+        # 8. Rate limiter triggers 429 on repeated failed admin logins
+        for _ in range(6):
+            r_fail = self.client.post(
+                "/api/admin/login",
+                json={"handle": "operator", "password": "wrong-password"},
+            )
+            self.assertEqual(r_fail.status_code, 403)
+        r_429 = self.client.post(
+            "/api/admin/login",
+            json={"handle": "operator", "password": "wrong-password"},
+        )
+        self.assertEqual(r_429.status_code, 429)
+
+    def test_exact_cent_split_negative_rollback_and_edit_guards(self) -> None:
+        op = self.client.post(
+            "/api/admin/login",
+            json={"handle": "operator", "password": "TestOpPassword#99"},
+        ).json()
+        op_h = {"Authorization": f"Bearer {op['token']}"}
+
+        # Register 4 students via local auth to test exact 3-way 10-pt split (no rounding dust)
+        students = []
+        for i in range(4):
+            r = self.client.post(
+                "/api/auth/register",
+                json={
+                    "handle": f"stu_cent_{i}",
+                    "display_name": f"Cent Student {i}",
+                    "password": "StrongPass#123",
+                    "house": "Nilgiri House",
+                },
+            )
+            self.assertEqual(r.status_code, 201)
+            students.append(r.json())
+
+        mkt = self.client.post(
+            "/api/admin/markets",
+            json={
+                "sport": "Badminton",
+                "question": "St. Mary's vs Dean's XI — Who takes Set 1?",
+                "options": ["St. Mary's", "Dean's XI"],
+            },
+            headers=op_h,
+        ).json()["market"]
+
+        # 3 winners bet 10 each (30 total), 1 loser bets 10 -> total pool 40.00
+        for i in range(3):
+            res = self.client.post(
+                "/api/predictions",
+                json={"market_id": mkt["id"], "side": "St. Mary's", "stake": 10},
+                headers={"Authorization": f"Bearer {students[i]['token']}"},
+            )
+            self.assertEqual(res.status_code, 201)
+        self.client.post(
+            "/api/predictions",
+            json={"market_id": mkt["id"], "side": "Dean's XI", "stake": 10},
+            headers={"Authorization": f"Bearer {students[3]['token']}"},
+        )
+
+        # Case-only option rename succeeds and syncs predictions.side
+        r_case = self.client.patch(
+            f"/api/admin/markets/{mkt['id']}",
+            json={
+                "question": "St. Mary's vs Dean's XI — Who takes Set 1?",
+                "context_note": "",
+                "options": ["St. Mary's", "Dean's xi"],
+            },
+            headers=op_h,
+        )
+        self.assertEqual(r_case.status_code, 200)
+
+        # Settle -> payouts must sum to exact 40.00 (13.34 + 13.33 + 13.33)
+        s = self.client.post(
+            f"/api/admin/markets/{mkt['id']}/settle",
+            json={"outcome": "St. Mary's", "note": "21-18"},
+            headers=op_h,
+        )
+        self.assertEqual(s.status_code, 200)
+        balances = [
+            self.client.get("/api/state", headers={"Authorization": f"Bearer {students[i]['token']}"}).json()["user"]["points"]
+            for i in range(3)
+        ]
+        self.assertEqual(sorted(balances), [1003.33, 1003.33, 1003.34])
+
+        # Cannot edit a settled market
+        r_bad_edit = self.client.patch(
+            f"/api/admin/markets/{mkt['id']}",
+            json={"question": "Changed", "context_note": "", "options": ["St. Mary's", "Dean's xi"]},
+            headers=op_h,
+        )
+        self.assertEqual(r_bad_edit.status_code, 400)
+
+        # Student 0 bets 1003 on another market, then operator reverses first market -> negative balance + warning
+        mkt2 = self.client.post(
+            "/api/admin/markets",
+            json={"sport": "Chess", "question": "Board 3 result?"},
+            headers=op_h,
+        ).json()["market"]
+        self.client.post(
+            "/api/predictions",
+            json={"market_id": mkt2["id"], "side": "YES", "stake": 1003},
+            headers={"Authorization": f"Bearer {students[0]['token']}"},
+        )
+
+        rev = self.client.post(
+            f"/api/admin/markets/{mkt['id']}/reverse",
+            json={"reopen": False, "reason": "Score dispute"},
+            headers=op_h,
+        )
+        self.assertEqual(rev.status_code, 200)
+        rev_data = rev.json()
+        self.assertEqual(rev_data["market"]["status"], "LOCKED")
+        self.assertEqual(len(rev_data["negative_balance_users"]), 1)
+        self.assertLess(rev_data["negative_balance_users"][0]["balance"], 0)
+
+        # Student with negative balance cannot bet >= 10
+        r_neg_bet = self.client.post(
+            "/api/predictions",
+            json={"market_id": mkt2["id"], "side": "NO", "stake": 10},
+            headers={"Authorization": f"Bearer {students[0]['token']}"},
+        )
+        self.assertEqual(r_neg_bet.status_code, 400)
+
+        # Whitespace-only team_a rejected in update_match
+        r_bad_match = self.client.patch(
+            "/api/admin/matches/mat_cricket_1",
+            json={"team_a": "   "},
+            headers=op_h,
+        )
+        self.assertEqual(r_bad_match.status_code, 400)
+
+    def test_house_cup_includes_all_students_beyond_top_30(self) -> None:
+        # Register 32 students in a distinct house so some fall outside LIMIT 30
+        store = self.app.state.store
+        for i in range(32):
+            store.register_student(
+                handle=f"house32_{i}",
+                display_name=f"House Student {i}",
+                password="StrongPass#123",
+                house="Himalaya House",
+            )
+
+        state = self.client.get("/api/state").json()
+        self.assertEqual(len(state["leaderboard"]), 30)
+        himalaya = next((h for h in state["house_standings"] if h["house"] == "Himalaya House"), None)
+        self.assertIsNotNone(himalaya)
+        self.assertEqual(himalaya["count"], 32)
+        self.assertEqual(himalaya["points"], 32000.0)
+
+    def test_streak_recomputation_across_multiple_markets(self) -> None:
+        priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
+        vikram = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-vikram"}).json()
+        op = self.client.post(
+            "/api/admin/login",
+            json={"handle": "operator", "password": "TestOpPassword#99"},
+        ).json()
+        op_h = {"Authorization": f"Bearer {op['token']}"}
+
+        m1 = self.client.post(
+            "/api/admin/markets",
+            json={"sport": "Chess", "question": "M1"},
+            headers=op_h,
+        ).json()["market"]
+        m2 = self.client.post(
+            "/api/admin/markets",
+            json={"sport": "Chess", "question": "M2"},
+            headers=op_h,
+        ).json()["market"]
+
+        # Priya places two bets on M1 (same winning side) and one bet on M2
+        for _ in range(2):
+            self.client.post(
+                "/api/predictions",
+                json={"market_id": m1["id"], "side": "YES", "stake": 25},
+                headers={"Authorization": f"Bearer {priya['token']}"},
+            )
+        self.client.post(
+            "/api/predictions",
+            json={"market_id": m1["id"], "side": "NO", "stake": 50},
+            headers={"Authorization": f"Bearer {vikram['token']}"},
+        )
+        self.client.post(
+            "/api/predictions",
+            json={"market_id": m2["id"], "side": "YES", "stake": 50},
+            headers={"Authorization": f"Bearer {priya['token']}"},
+        )
+        self.client.post(
+            "/api/predictions",
+            json={"market_id": m2["id"], "side": "NO", "stake": 50},
+            headers={"Authorization": f"Bearer {vikram['token']}"},
+        )
+
+        # Settle M1 YES (Priya streak=2), then M2 YES (Priya streak=3)
+        self.client.post(f"/api/admin/markets/{m1['id']}/settle", json={"outcome": "YES"}, headers=op_h)
+        self.client.post(f"/api/admin/markets/{m2['id']}/settle", json={"outcome": "YES"}, headers=op_h)
+        st = self.client.get("/api/state", headers={"Authorization": f"Bearer {priya['token']}"}).json()
+        self.assertEqual(st["user"]["current_streak"], 3)
+        self.assertEqual(st["user"]["best_streak"], 3)
+
+        # Reverse M1: Priya's streak must recompute to 1 (from M2), NOT 0!
+        self.client.post(f"/api/admin/markets/{m1['id']}/reverse", json={"reopen": False}, headers=op_h)
+        st2 = self.client.get("/api/state", headers={"Authorization": f"Bearer {priya['token']}"}).json()
+        self.assertEqual(st2["user"]["current_streak"], 1)
+        self.assertEqual(st2["user"]["best_streak"], 1)
+
+    def test_admin_test_users_and_delete_user(self) -> None:
+        op = self.client.post(
+            "/api/admin/login",
+            json={"handle": "operator", "password": "TestOpPassword#99"},
+        ).json()
+        op_h = {"Authorization": f"Bearer {op['token']}"}
+
+        # Register a student in a unique house so House Cup visibility is easy to verify
+        reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "handle": "qa_tester_1",
+                "display_name": "QA Tester",
+                "password": "StrongPass#123",
+                "house": "QA House",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        qa_user = reg.json()["user"]
+        qa_tok = reg.json()["token"]
+
+        # Boost QA Tester to #1 so they'd definitely be in top 30 leaderboard if not hidden
+        self.client.post(
+            f"/api/admin/users/{qa_user['id']}/adjust",
+            json={"delta": 5000, "reason": "QA boost"},
+            headers=op_h,
+        )
+
+        st_before = self.client.get("/api/state", headers={"Authorization": f"Bearer {qa_tok}"}).json()
+        self.assertTrue(any(u["id"] == qa_user["id"] for u in st_before["leaderboard"]))
+        self.assertTrue(any(h["house"] == "QA House" for h in st_before["house_standings"]))
+        self.assertEqual(st_before["user_rank"], 1)
+
+        # Mark as test user -> hidden from leaderboard, house_standings, and user_rank,
+        # yet still appears in /api/admin/state and can place predictions normally
+        mark = self.client.post(
+            f"/api/admin/users/{qa_user['id']}/test-status",
+            json={"is_test_user": True},
+            headers=op_h,
+        )
+        self.assertEqual(mark.status_code, 200)
+        self.assertTrue(mark.json()["user"]["is_test_user"])
+
+        st_hidden = self.client.get("/api/state", headers={"Authorization": f"Bearer {qa_tok}"}).json()
+        self.assertFalse(any(u["id"] == qa_user["id"] for u in st_hidden["leaderboard"]))
+        self.assertFalse(any(h["house"] == "QA House" for h in st_hidden["house_standings"]))
+        self.assertIsNone(st_hidden["user_rank"])
+        self.assertEqual(st_hidden["user"]["points"], 6000.0)
+
+        # Test user can still place predictions normally
+        mkt = self.client.post(
+            "/api/admin/markets",
+            json={"sport": "Chess", "question": "QA test market?"},
+            headers=op_h,
+        ).json()["market"]
+        bet = self.client.post(
+            "/api/predictions",
+            json={"market_id": mkt["id"], "side": "YES", "stake": 250},
+            headers={"Authorization": f"Bearer {qa_tok}"},
+        )
+        self.assertEqual(bet.status_code, 201)
+        self.assertEqual(bet.json()["market"]["yes_pool"], 250.0)
+
+        # Still visible in admin users list
+        adm_state = self.client.get("/api/admin/state", headers=op_h).json()
+        adm_qa = next((u for u in adm_state["operator"]["users"] if u["id"] == qa_user["id"]), None)
+        self.assertIsNotNone(adm_qa)
+        self.assertTrue(adm_qa["is_test_user"])
+
+        # Unmark restores them to public standings
+        unmark = self.client.post(
+            f"/api/admin/users/{qa_user['id']}/test-status",
+            json={"is_test_user": False},
+            headers=op_h,
+        )
+        self.assertEqual(unmark.status_code, 200)
+        st_restored = self.client.get("/api/state").json()
+        self.assertTrue(any(u["id"] == qa_user["id"] for u in st_restored["leaderboard"]))
+
+        # Cannot delete operator account
+        del_op = self.client.delete(f"/api/admin/users/{op['user']['id']}", headers=op_h)
+        self.assertEqual(del_op.status_code, 400)
+
+        # Delete QA user -> removes user, invalidates token, and recomputes affected market pool to 0.0
+        del_qa = self.client.delete(f"/api/admin/users/{qa_user['id']}", headers=op_h)
+        self.assertEqual(del_qa.status_code, 200)
+        self.assertIn(mkt["id"], del_qa.json()["affected_markets"])
+
+        # Deleted user's token is now rejected
+        r_dead = self.client.post(
+            "/api/predictions",
+            json={"market_id": mkt["id"], "side": "NO", "stake": 20},
+            headers={"Authorization": f"Bearer {qa_tok}"},
+        )
+        self.assertEqual(r_dead.status_code, 401)
+
+        # Market pool recomputed accurately back to 0.0
+        st_after_del = self.client.get("/api/state").json()
+        self.assertFalse(any(u["id"] == qa_user["id"] for u in st_after_del["leaderboard"]))
+        mkt_after = next(m for m in st_after_del["markets"] if m["id"] == mkt["id"])
+        self.assertEqual(mkt_after["yes_pool"], 0.0)
+        self.assertEqual(mkt_after["total_pool"], 0.0)
 
 
 if __name__ == "__main__":
