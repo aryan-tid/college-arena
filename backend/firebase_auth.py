@@ -1,0 +1,71 @@
+"""Firebase Google ID Token verifier for CampusArena."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
+
+from backend.config import Settings
+
+try:
+    import firebase_admin
+    from firebase_admin import auth as fb_auth
+    from firebase_admin import credentials as fb_credentials
+except ImportError:  # pragma: no cover
+    firebase_admin = None
+    fb_auth = None
+    fb_credentials = None
+
+
+class FirebaseTokenVerifier:
+    """Verifies Firebase Auth Google ID tokens using Admin SDK or Google public JWKS certs."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._request = google_requests.Request()
+        self._admin_app = None
+
+        if (
+            firebase_admin is not None
+            and settings.firebase_service_account_path
+            and os.path.exists(settings.firebase_service_account_path)
+        ):
+            try:
+                self._admin_app = firebase_admin.get_app("campusarena")
+            except ValueError:
+                cred = fb_credentials.Certificate(settings.firebase_service_account_path)
+                self._admin_app = firebase_admin.initialize_app(cred, name="campusarena")
+
+    def verify(self, raw_id_token: str) -> dict[str, Any]:
+        token = (raw_id_token or "").strip()
+        if not token:
+            raise ValueError("Missing Firebase ID token.")
+
+        if self._admin_app is not None and fb_auth is not None:
+            decoded = fb_auth.verify_id_token(token, app=self._admin_app)
+        else:
+            if not self.settings.firebase_project_id:
+                raise RuntimeError("Firebase authentication is not configured on the server yet.")
+            decoded = google_id_token.verify_firebase_token(
+                token,
+                self._request,
+                audience=self.settings.firebase_project_id,
+            )
+
+        uid = decoded.get("uid") or decoded.get("user_id") or decoded.get("sub")
+        if not uid:
+            raise ValueError("Invalid Firebase token payload: missing user ID.")
+
+        email = (decoded.get("email") or "").strip().lower()
+        name = (decoded.get("name") or (email.split("@")[0] if email else "Campus Student")).strip()
+        picture = (decoded.get("picture") or "").strip()
+        return {
+            "uid": uid,
+            "email": email,
+            "name": name,
+            "picture": picture,
+            "email_verified": bool(decoded.get("email_verified", False)),
+        }

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>CampusArena · Operator Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-crest">OP</div>
+          <div>
+            <div class="brand-title">CampusArena Control</div>
+            <div class="brand-sub"><span class="live-dot"></span><span>Operator Override Console</span></div>
+          </div>
+        </div>
+        <div class="topbar-right" id="adminTopActions"></div>
+      </div>
+    </header>
+
+    <main id="adminMain"></main>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="/static/admin.js"></script>
+</body>
+</html>

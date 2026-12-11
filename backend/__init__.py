@@ -1,0 +1,1 @@
+"""CampusArena FastAPI Backend Package."""

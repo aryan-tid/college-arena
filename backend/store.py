@@ -1,0 +1,1995 @@
+"""Transactional SQLite store for CampusArena (Zero-Cash Model B Shared-Pool Engine)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from backend.config import Settings
+
+STARTING_POINTS = 1000.0
+MIN_STAKE = 10.0
+SUPPORTED_SPORTS = [
+    "Cricket",
+    "Football",
+    "Badminton",
+    "Carrom",
+    "Chess",
+    "Kho Kho",
+    "Volleyball",
+    "Table Tennis",
+]
+ALLOWED_MATCH_STATUSES = {"UPCOMING", "LIVE", "BREAK", "COMPLETED"}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def round_pts(val: float) -> float:
+    return round(float(val), 2)
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"pbkdf2_sha256${salt}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, salt, hex_digest = stored.split("$", 2)
+        if scheme != "pbkdf2_sha256":
+            return False
+        candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+        return hmac.compare_digest(candidate, hex_digest)
+    except ValueError:
+        return False
+
+
+class EventBroadcaster:
+    """Thread-safe + asyncio-compatible SSE pub/sub."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[str]]] = []
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue[str]:
+        q: asyncio.Queue[str] = asyncio.Queue(maxsize=64)
+        with self._lock:
+            self._subscribers.append((loop, q))
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[str]) -> None:
+        with self._lock:
+            self._subscribers = [(lp, sub_q) for lp, sub_q in self._subscribers if sub_q is not q]
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        msg = f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
+        with self._lock:
+            for loop, q in list(self._subscribers):
+                if loop.is_closed():
+                    continue
+                try:
+                    loop.call_soon_threadsafe(self._safe_put, q, msg)
+                except RuntimeError:
+                    pass
+
+    @staticmethod
+    def _safe_put(q: asyncio.Queue[str], msg: str) -> None:
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            pass
+
+
+class CampusArenaStore:
+    """SQLite WAL + BEGIN IMMEDIATE transactional store."""
+
+    def __init__(self, settings: Settings, db_path: str | None = None, seed_demo: bool = True) -> None:
+        self.settings = settings
+        self.db_path = db_path or settings.db_path
+        self.db_lock = threading.RLock()
+        self.broadcaster = EventBroadcaster()
+        self._init_schema()
+        if seed_demo:
+            self._seed_initial_data()
+
+    def create_token(self, user_id: str, role: str) -> str:
+        exp = int(time.time()) + 60 * 60 * 24 * 7
+        payload = f"{user_id}|{role}|{exp}"
+        sig = hmac.new(self.settings.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{payload}|{sig}"
+
+    def verify_token(self, token: str) -> tuple[str, str] | None:
+        try:
+            parts = token.split("|")
+            if len(parts) != 4:
+                return None
+            user_id, role, exp_s, sig = parts
+            if int(exp_s) < int(time.time()):
+                return None
+            payload = f"{user_id}|{role}|{exp_s}"
+            expected = hmac.new(self.settings.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                return None
+            return user_id, role
+        except Exception:
+            return None
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id TEXT PRIMARY KEY,
+                        handle TEXT UNIQUE NOT NULL,
+                        firebase_uid TEXT UNIQUE,
+                        email TEXT,
+                        avatar_url TEXT NOT NULL DEFAULT '',
+                        display_name TEXT NOT NULL,
+                        house TEXT NOT NULL DEFAULT 'Campus General',
+                        favorite_sport TEXT NOT NULL DEFAULT 'Cricket',
+                        role TEXT NOT NULL CHECK (role IN ('student', 'operator')),
+                        password_hash TEXT NOT NULL DEFAULT '',
+                        points REAL NOT NULL DEFAULT 1000.0,
+                        total_staked REAL NOT NULL DEFAULT 0.0,
+                        total_won REAL NOT NULL DEFAULT 0.0,
+                        predictions_count INTEGER NOT NULL DEFAULT 0,
+                        wins_count INTEGER NOT NULL DEFAULT 0,
+                        current_streak INTEGER NOT NULL DEFAULT 0,
+                        best_streak INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS matches (
+                        id TEXT PRIMARY KEY,
+                        sport TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        team_a TEXT NOT NULL,
+                        team_b TEXT NOT NULL,
+                        score_a TEXT NOT NULL DEFAULT '0',
+                        score_b TEXT NOT NULL DEFAULT '0',
+                        status TEXT NOT NULL DEFAULT 'UPCOMING',
+                        period_info TEXT NOT NULL DEFAULT '',
+                        venue TEXT NOT NULL DEFAULT '',
+                        start_time TEXT NOT NULL DEFAULT '',
+                        commentary TEXT NOT NULL DEFAULT '',
+                        player_stats_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS markets (
+                        id TEXT PRIMARY KEY,
+                        match_id TEXT,
+                        sport TEXT NOT NULL,
+                        question TEXT NOT NULL,
+                        context_note TEXT NOT NULL DEFAULT '',
+                        options_json TEXT NOT NULL DEFAULT '["YES", "NO"]',
+                        pools_json TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'LOCKED', 'SETTLED', 'VOIDED')),
+                        yes_pool REAL NOT NULL DEFAULT 0.0,
+                        no_pool REAL NOT NULL DEFAULT 0.0,
+                        outcome TEXT,
+                        settlement_batch_id TEXT,
+                        settlement_note TEXT NOT NULL DEFAULT '',
+                        created_by TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        settled_at TEXT,
+                        FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE SET NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS predictions (
+                        id TEXT PRIMARY KEY,
+                        market_id TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        stake REAL NOT NULL CHECK (stake > 0),
+                        status TEXT NOT NULL DEFAULT 'LOCKED' CHECK (status IN ('LOCKED', 'WON', 'LOST', 'REFUNDED')),
+                        payout REAL NOT NULL DEFAULT 0.0,
+                        net_profit REAL NOT NULL DEFAULT 0.0,
+                        prev_streak INTEGER NOT NULL DEFAULT 0,
+                        prev_best_streak INTEGER NOT NULL DEFAULT 0,
+                        locked_at TEXT NOT NULL,
+                        settled_at TEXT,
+                        FOREIGN KEY (market_id) REFERENCES markets(id) ON DELETE CASCADE,
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS ledger (
+                        id TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        market_id TEXT,
+                        prediction_id TEXT,
+                        batch_id TEXT,
+                        tx_type TEXT NOT NULL,
+                        amount REAL NOT NULL,
+                        balance_after REAL NOT NULL,
+                        note TEXT NOT NULL DEFAULT '',
+                        actor_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    );
+
+                    CREATE TABLE IF NOT EXISTS audit_logs (
+                        id TEXT PRIMARY KEY,
+                        actor_id TEXT NOT NULL,
+                        actor_name TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        target_type TEXT NOT NULL,
+                        target_id TEXT NOT NULL,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_predictions_market ON predictions(market_id);
+                    CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id);
+                    CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id);
+                    CREATE INDEX IF NOT EXISTS idx_ledger_batch ON ledger(batch_id);
+                    """
+                )
+                self._migrate_mcq_schema(conn)
+            finally:
+                conn.close()
+
+    def _migrate_mcq_schema(self, conn: sqlite3.Connection) -> None:
+        """Upgrade existing databases cleanly to support MCQ options & pools."""
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(markets)").fetchall()}
+        if "options_json" not in cols:
+            conn.execute("ALTER TABLE markets ADD COLUMN options_json TEXT NOT NULL DEFAULT '[\"YES\", \"NO\"]'")
+        if "pools_json" not in cols:
+            conn.execute("ALTER TABLE markets ADD COLUMN pools_json TEXT NOT NULL DEFAULT '{}'")
+            rows = conn.execute("SELECT id, yes_pool, no_pool FROM markets").fetchall()
+            for r in rows:
+                pools = {"YES": round_pts(r["yes_pool"]), "NO": round_pts(r["no_pool"])}
+                conn.execute("UPDATE markets SET pools_json = ? WHERE id = ?", (json.dumps(pools), r["id"]))
+
+        pred_ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='predictions'"
+        ).fetchone()
+        if pred_ddl_row and "CHECK (side IN ('YES', 'NO'))" in (pred_ddl_row["sql"] or ""):
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    CREATE TABLE predictions_new (
+                        id TEXT PRIMARY KEY,
+                        market_id TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        stake REAL NOT NULL CHECK (stake > 0),
+                        status TEXT NOT NULL DEFAULT 'LOCKED' CHECK (status IN ('LOCKED', 'WON', 'LOST', 'REFUNDED')),
+                        payout REAL NOT NULL DEFAULT 0.0,
+                        net_profit REAL NOT NULL DEFAULT 0.0,
+                        prev_streak INTEGER NOT NULL DEFAULT 0,
+                        prev_best_streak INTEGER NOT NULL DEFAULT 0,
+                        locked_at TEXT NOT NULL,
+                        settled_at TEXT,
+                        FOREIGN KEY (market_id) REFERENCES markets(id) ON DELETE CASCADE,
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    )
+                    """
+                )
+                conn.execute("INSERT INTO predictions_new SELECT * FROM predictions")
+                conn.execute("DROP TABLE predictions")
+                conn.execute("ALTER TABLE predictions_new RENAME TO predictions")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_market ON predictions(market_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id)")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+    def _seed_initial_data(self) -> None:
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                now = utc_now()
+                op_row = conn.execute(
+                    "SELECT id FROM users WHERE handle = ?", (self.settings.operator_handle,)
+                ).fetchone()
+                if not op_row:
+                    op_id = "usr_operator_1"
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            id, handle, display_name, house, favorite_sport, role,
+                            password_hash, points, created_at
+                        ) VALUES (?, ?, ?, ?, ?, 'operator', ?, ?, ?)
+                        """,
+                        (
+                            op_id,
+                            self.settings.operator_handle,
+                            "Tournament Desk",
+                            "Sports Council",
+                            "Cricket",
+                            hash_password(self.settings.operator_password),
+                            STARTING_POINTS,
+                            now,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
+                        VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"led_{secrets.token_hex(6)}",
+                            op_id,
+                            STARTING_POINTS,
+                            STARTING_POINTS,
+                            "Initial operator allocation (zero-cash points)",
+                            op_id,
+                            now,
+                        ),
+                    )
+                else:
+                    # Sync operator password hash with .env on startup
+                    conn.execute(
+                        "UPDATE users SET password_hash = ? WHERE id = ?",
+                        (hash_password(self.settings.operator_password), op_row["id"]),
+                    )
+
+                existing_matches = conn.execute("SELECT COUNT(*) AS c FROM matches").fetchone()["c"]
+                if existing_matches > 0:
+                    return
+
+                sample_students = [
+                    ("usr_stu_aarav", "23cs041", "Aarav Kulkarni", "Nilgiri House", "Cricket", "demo123"),
+                    ("usr_stu_diya", "23ec019", "Diya Menon", "Vindhya House", "Badminton", "demo123"),
+                    ("usr_stu_rohit", "22me088", "Rohit Sharma", "Satpura House", "Football", "demo123"),
+                    ("usr_stu_zoya", "24cs105", "Zoya Khan", "Aravali House", "Chess", "demo123"),
+                    ("usr_stu_karthik", "23ee062", "Karthik Nair", "Shivalik House", "Volleyball", "demo123"),
+                ]
+                for uid, handle, name, house, fav, pwd in sample_students:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO users (
+                            id, handle, display_name, house, favorite_sport, role,
+                            password_hash, points, created_at
+                        ) VALUES (?, ?, ?, ?, ?, 'student', ?, ?, ?)
+                        """,
+                        (uid, handle, name, house, fav, hash_password(pwd), STARTING_POINTS, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
+                        VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, 'system', ?)
+                        """,
+                        (
+                            f"led_{secrets.token_hex(6)}",
+                            uid,
+                            STARTING_POINTS,
+                            STARTING_POINTS,
+                            "Welcome campus allocation (1,000 free pts)",
+                            now,
+                        ),
+                    )
+
+                matches_seed = [
+                    (
+                        "mat_cricket_1",
+                        "Cricket",
+                        "Inter-Hostel T20 Semi-Final",
+                        "Nilgiri Strikers",
+                        "Vindhya Royals",
+                        "156/4 (18.2)",
+                        "134/5 (16.4)",
+                        "LIVE",
+                        "2nd Inn · Need 23 off 20 balls",
+                        "Main Oval Ground",
+                        "19:30 IST",
+                        "Vindhya cruising at 8.1 RPO, but Nilgiri saved 2 overs of express pace.",
+                        json.dumps([
+                            {"player": "V. Deshmukh", "team": "Nilgiri Strikers", "stat": "68* (41)", "note": "5 fours · 3 sixes"},
+                            {"player": "R. Malhotra", "team": "Vindhya Royals", "stat": "49 (32)", "note": "On strike"},
+                            {"player": "S. Iyer", "team": "Nilgiri Strikers", "stat": "2/19 (3.0)", "note": "1.2 ov left"},
+                        ]),
+                    ),
+                    (
+                        "mat_football_1",
+                        "Football",
+                        "Dean's Cup Quarter-Final",
+                        "Mech United",
+                        "CS Rovers",
+                        "2",
+                        "1",
+                        "LIVE",
+                        "74' · 2nd Half",
+                        "Central Turf Pitch",
+                        "Live Now",
+                        "CS Rovers pressing high with 3 corners in the last 6 minutes.",
+                        json.dumps([
+                            {"player": "A. Chhetri", "team": "Mech United", "stat": "2 Goals", "note": "19', 58'"},
+                            {"player": "N. Joseph", "team": "CS Rovers", "stat": "1 Goal · 4 SOT", "note": "41' volley"},
+                        ]),
+                    ),
+                    (
+                        "mat_badminton_1",
+                        "Badminton",
+                        "Men's Singles Championship",
+                        "Rohan Verma",
+                        "Kabir Nair",
+                        "1 (18)",
+                        "1 (16)",
+                        "LIVE",
+                        "Decider Set 3 · 18-16",
+                        "SAC Indoor Court 1",
+                        "Live Now",
+                        "Long baseline rallies — Kabir testing Rohan's backhand corner.",
+                        json.dumps([
+                            {"player": "Rohan Verma", "team": "CSE '26", "stat": "14 Smashes", "note": "72% net win"},
+                            {"player": "Kabir Nair", "team": "ECE '25", "stat": "11 Winners", "note": "4 net kills"},
+                        ]),
+                    ),
+                    (
+                        "mat_carrom_1",
+                        "Carrom",
+                        "Board Masters Knockout",
+                        "Hostel 4 Aces",
+                        "Hostel 7 Kings",
+                        "18",
+                        "14",
+                        "LIVE",
+                        "Board 6 of 8",
+                        "Common Room Hall B",
+                        "Live Now",
+                        "Hostel 4 pocketed the Queen + cover in Board 5.",
+                        json.dumps([
+                            {"player": "P. Joshi", "team": "Hostel 4 Aces", "stat": "2 Queens", "note": "1 White Slam"},
+                            {"player": "M. Tiwari", "team": "Hostel 7 Kings", "stat": "11 Coins", "note": "92% cut accuracy"},
+                        ]),
+                    ),
+                    (
+                        "mat_chess_1",
+                        "Chess",
+                        "Rapid Open — Board 1",
+                        "Ananya Iyer (2140)",
+                        "Siddharth Rao (2095)",
+                        "0.5",
+                        "0.5",
+                        "LIVE",
+                        "Move 34 · 04:12 vs 03:48",
+                        "Seminar Hall 204",
+                        "Round 5",
+                        "Sicilian Najdorf rook-and-bishop endgame.",
+                        json.dumps([
+                            {"player": "Ananya Iyer", "team": "White", "stat": "+0.6 eval", "note": "Passed d-pawn"},
+                            {"player": "Siddharth Rao", "team": "Black", "stat": "03:48 clock", "note": "Active rook"},
+                        ]),
+                    ),
+                    (
+                        "mat_khokho_1",
+                        "Kho Kho",
+                        "Floodlight Semis",
+                        "Civil Titans",
+                        "ECE Panthers",
+                        "0",
+                        "0",
+                        "UPCOMING",
+                        "Starts in 45 mins",
+                        "Red Clay Arena",
+                        "21:00 IST",
+                        "Both squads undefeated through group stage.",
+                        json.dumps([
+                            {"player": "T. Pawar", "team": "Civil Titans", "stat": "11 Touches", "note": "Tournament avg 3.2"},
+                            {"player": "K. Reddy", "team": "ECE Panthers", "stat": "4m 18s", "note": "Best defender run"},
+                        ]),
+                    ),
+                    (
+                        "mat_volleyball_1",
+                        "Volleyball",
+                        "Quad Court Clash",
+                        "BioTech Spikers",
+                        "Aero Falcons",
+                        "2 (21)",
+                        "1 (19)",
+                        "LIVE",
+                        "Set 4 · 21-19",
+                        "North Quad Court",
+                        "Live Now",
+                        "BioTech 4 points away from sealing the best-of-5.",
+                        json.dumps([
+                            {"player": "D. Gill", "team": "BioTech Spikers", "stat": "16 Kills", "note": "5 Blocks"},
+                            {"player": "H. Bansal", "team": "Aero Falcons", "stat": "14 Kills", "note": "3 Aces"},
+                        ]),
+                    ),
+                    (
+                        "mat_tt_1",
+                        "Table Tennis",
+                        "Auditorium Women's Final",
+                        "Meera Sen",
+                        "Tanya Bose",
+                        "3",
+                        "2",
+                        "COMPLETED",
+                        "Final · 11-9 in 5th",
+                        "Old Auditorium Stage",
+                        "Completed",
+                        "Meera rallied from 6-9 down in the decider.",
+                        json.dumps([
+                            {"player": "Meera Sen", "team": "Winner", "stat": "3-2 (11-9)", "note": "78% 3rd-ball attack"},
+                            {"player": "Tanya Bose", "team": "Runner-up", "stat": "2-3", "note": "4 edge saves"},
+                        ]),
+                    ),
+                ]
+                for row in matches_seed:
+                    conn.execute(
+                        """
+                        INSERT INTO matches (
+                            id, sport, title, team_a, team_b, score_a, score_b,
+                            status, period_info, venue, start_time, commentary,
+                            player_stats_json, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (*row, now),
+                    )
+
+                markets_seed = [
+                    (
+                        "mkt_cric_chase",
+                        "mat_cricket_1",
+                        "Cricket",
+                        "Will Vindhya Royals chase down 157 inside 20 overs?",
+                        "Settles YES if Vindhya Royals win in regulation.",
+                        "OPEN",
+                    ),
+                    (
+                        "mkt_cric_sixes",
+                        "mat_cricket_1",
+                        "Cricket",
+                        "Will at least 2 sixes be hit in the final 3 overs?",
+                        "Legal deliveries from 17.1 to 20.0 overs.",
+                        "OPEN",
+                    ),
+                    (
+                        "mkt_foot_goal",
+                        "mat_football_1",
+                        "Football",
+                        "Will CS Rovers score an equalizer before full-time?",
+                        "Regulation 90 + stoppage time.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                    (
+                        "mkt_foot_winner",
+                        "mat_football_1",
+                        "Football",
+                        "Full-Time Match Result: Who takes the Quarter-Final?",
+                        "90 mins + stoppage time.",
+                        "OPEN",
+                        ["Mech United", "Draw", "CS Rovers"],
+                    ),
+                    (
+                        "mkt_bad_set3",
+                        "mat_badminton_1",
+                        "Badminton",
+                        "Will Rohan Verma close out Set 3 without going to deuce?",
+                        "YES if winner reaches 21 while loser has <= 19.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                    (
+                        "mkt_carrom_queen",
+                        "mat_carrom_1",
+                        "Carrom",
+                        "Will Hostel 4 Aces hold their lead to win on Board 8?",
+                        "Includes bonus Queen points across all 8 boards.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                    (
+                        "mkt_chess_win",
+                        "mat_chess_1",
+                        "Chess",
+                        "Will Board 1 end in a decisive result (not a draw)?",
+                        "Settles YES if either player scores 1.0.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                    (
+                        "mkt_kho_opener",
+                        "mat_khokho_1",
+                        "Kho Kho",
+                        "Will Civil Titans score 10+ points in their first turn?",
+                        "Locks at whistle.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                    (
+                        "mkt_volley_set4",
+                        "mat_volleyball_1",
+                        "Volleyball",
+                        "Will BioTech Spikers win the match in 4 sets?",
+                        "Settles YES if BioTech takes Set 4.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                    (
+                        "mkt_tt_settled",
+                        "mat_tt_1",
+                        "Table Tennis",
+                        "Did Meera Sen win the Women's Singles Final in 5 sets?",
+                        "Official umpire scorecard.",
+                        "OPEN",
+                        ["YES", "NO"],
+                    ),
+                ]
+                for item in markets_seed:
+                    if len(item) == 6:
+                        mid, match_id, sport, question, ctx_note, mstatus = item
+                        opts = ["YES", "NO"]
+                    else:
+                        mid, match_id, sport, question, ctx_note, mstatus, opts = item
+                    pools_init = {o: 0.0 for o in opts}
+                    conn.execute(
+                        """
+                        INSERT INTO markets (
+                            id, match_id, sport, question, context_note, options_json, pools_json, status,
+                            created_by, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'usr_operator_1', ?, ?)
+                        """,
+                        (mid, match_id, sport, question, ctx_note, json.dumps(opts), json.dumps(pools_init), mstatus, now, now),
+                    )
+            finally:
+                conn.close()
+
+            self.place_prediction("usr_stu_aarav", "mkt_cric_chase", "NO", 150)
+            self.place_prediction("usr_stu_diya", "mkt_cric_chase", "YES", 100)
+            self.place_prediction("usr_stu_rohit", "mkt_cric_chase", "YES", 120)
+            self.place_prediction("usr_stu_zoya", "mkt_cric_sixes", "YES", 140)
+            self.place_prediction("usr_stu_karthik", "mkt_cric_sixes", "NO", 80)
+
+            self.place_prediction("usr_stu_rohit", "mkt_foot_goal", "NO", 200)
+            self.place_prediction("usr_stu_aarav", "mkt_foot_goal", "YES", 110)
+            self.place_prediction("usr_stu_rohit", "mkt_foot_winner", "Mech United", 150)
+            self.place_prediction("usr_stu_diya", "mkt_foot_winner", "Draw", 80)
+            self.place_prediction("usr_stu_zoya", "mkt_foot_winner", "CS Rovers", 120)
+
+            self.place_prediction("usr_stu_diya", "mkt_bad_set3", "YES", 180)
+            self.place_prediction("usr_stu_zoya", "mkt_bad_set3", "NO", 90)
+
+            self.place_prediction("usr_stu_zoya", "mkt_chess_win", "YES", 150)
+            self.place_prediction("usr_stu_karthik", "mkt_chess_win", "NO", 150)
+
+            self.place_prediction("usr_stu_karthik", "mkt_volley_set4", "YES", 160)
+            self.place_prediction("usr_stu_diya", "mkt_volley_set4", "NO", 80)
+
+            self.place_prediction("usr_stu_aarav", "mkt_tt_settled", "YES", 100)
+            self.place_prediction("usr_stu_rohit", "mkt_tt_settled", "NO", 100)
+            self.settle_market("usr_operator_1", "mkt_tt_settled", "YES", "Official scorecard 3-2 (11-9 in 5th)")
+
+    def _serialize_user(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "handle": row["handle"],
+            "email": row["email"] or "",
+            "avatar_url": row["avatar_url"] or "",
+            "display_name": row["display_name"],
+            "house": row["house"],
+            "favorite_sport": row["favorite_sport"],
+            "role": row["role"],
+            "points": round_pts(row["points"]),
+            "total_staked": round_pts(row["total_staked"]),
+            "total_won": round_pts(row["total_won"]),
+            "predictions_count": row["predictions_count"],
+            "wins_count": row["wins_count"],
+            "current_streak": row["current_streak"],
+            "best_streak": row["best_streak"],
+            "created_at": row["created_at"],
+        }
+
+    def _serialize_match(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            stats = json.loads(row["player_stats_json"] or "[]")
+        except json.JSONDecodeError:
+            stats = []
+        return {
+            "id": row["id"],
+            "sport": row["sport"],
+            "title": row["title"],
+            "team_a": row["team_a"],
+            "team_b": row["team_b"],
+            "score_a": row["score_a"],
+            "score_b": row["score_b"],
+            "status": row["status"],
+            "period_info": row["period_info"],
+            "venue": row["venue"],
+            "start_time": row["start_time"],
+            "commentary": row["commentary"],
+            "player_stats": stats,
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _normalize_options(raw_options: Any) -> list[str]:
+        if raw_options is None or raw_options == []:
+            return ["YES", "NO"]
+        if not isinstance(raw_options, list):
+            raise ValueError("Options must be a list of choice labels.")
+        cleaned: list[str] = []
+        seen_lower: set[str] = set()
+        for item in raw_options:
+            label = str(item or "").strip()
+            if not label:
+                continue
+            if len(label) > 48:
+                raise ValueError("Each option label must be 48 characters or fewer.")
+            low = label.lower()
+            if low == "void":
+                raise ValueError("'VOID' is reserved and cannot be used as a choice label.")
+            if low not in seen_lower:
+                seen_lower.add(low)
+                cleaned.append(label)
+        if len(cleaned) < 2 or len(cleaned) > 8:
+            raise ValueError("Markets must have between 2 and 8 distinct options.")
+        return cleaned
+
+    def _serialize_market(
+        self, row: sqlite3.Row, backers_map: dict[str, int] | None = None
+    ) -> dict[str, Any]:
+        try:
+            opt_labels = json.loads(row["options_json"] or '["YES", "NO"]')
+        except (json.JSONDecodeError, KeyError, IndexError):
+            opt_labels = ["YES", "NO"]
+        if not isinstance(opt_labels, list) or len(opt_labels) < 2:
+            opt_labels = ["YES", "NO"]
+
+        try:
+            raw_pools = json.loads(row["pools_json"] or "{}")
+        except (json.JSONDecodeError, KeyError, IndexError):
+            raw_pools = {}
+        if not raw_pools and opt_labels == ["YES", "NO"]:
+            raw_pools = {"YES": round_pts(row["yes_pool"]), "NO": round_pts(row["no_pool"])}
+
+        pools = {lbl: round_pts(raw_pools.get(lbl, 0.0)) for lbl in opt_labels}
+        tot = round_pts(sum(pools.values()))
+        funded_count = sum(1 for v in pools.values() if v > 0)
+        is_unopposed = (funded_count <= 1) and tot > 0
+
+        options_detail: list[dict[str, Any]] = []
+        backers_map = backers_map or {}
+        for idx, lbl in enumerate(opt_labels):
+            p = pools[lbl]
+            if tot > 0:
+                pct = round((p / tot) * 100, 1)
+            else:
+                pct = round(100.0 / len(opt_labels), 1)
+            other_pool = round_pts(tot - p)
+            mult = round(tot / p, 2) if (p > 0 and other_pool > 0) else (1.0 if p > 0 else None)
+            options_detail.append(
+                {
+                    "label": lbl,
+                    "pool": p,
+                    "pct": pct,
+                    "multiplier": mult,
+                    "backers": int(backers_map.get(lbl, 0)),
+                    "index": idx,
+                }
+            )
+
+        is_binary_yn = [o.upper() for o in opt_labels] == ["YES", "NO"]
+        yp = pools.get("YES", round_pts(row["yes_pool"])) if is_binary_yn else (options_detail[0]["pool"] if options_detail else 0.0)
+        np_ = pools.get("NO", round_pts(row["no_pool"])) if is_binary_yn else (options_detail[1]["pool"] if len(options_detail) > 1 else 0.0)
+        yes_pct = options_detail[0]["pct"] if options_detail else 50.0
+        no_pct = options_detail[1]["pct"] if len(options_detail) > 1 else 50.0
+        yes_mult = options_detail[0]["multiplier"] if options_detail else None
+        no_mult = options_detail[1]["multiplier"] if len(options_detail) > 1 else None
+
+        return {
+            "id": row["id"],
+            "match_id": row["match_id"],
+            "sport": row["sport"],
+            "question": row["question"],
+            "context_note": row["context_note"],
+            "options": options_detail,
+            "is_binary_yes_no": is_binary_yn,
+            "status": row["status"],
+            "yes_pool": yp,
+            "no_pool": np_,
+            "total_pool": tot,
+            "yes_pct": yes_pct,
+            "no_pct": no_pct,
+            "yes_multiplier": yes_mult,
+            "no_multiplier": no_mult,
+            "yes_backers": options_detail[0]["backers"] if options_detail else 0,
+            "no_backers": options_detail[1]["backers"] if len(options_detail) > 1 else 0,
+            "is_unopposed": is_unopposed,
+            "outcome": row["outcome"],
+            "settlement_batch_id": row["settlement_batch_id"],
+            "settlement_note": row["settlement_note"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "settled_at": row["settled_at"],
+        }
+
+    def _log_audit(
+        self,
+        conn: sqlite3.Connection,
+        actor_id: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        details: dict[str, Any],
+    ) -> None:
+        actor_row = conn.execute("SELECT display_name FROM users WHERE id = ?", (actor_id,)).fetchone()
+        actor_name = actor_row["display_name"] if actor_row else actor_id
+        conn.execute(
+            """
+            INSERT INTO audit_logs (id, actor_id, actor_name, action, target_type, target_id, details_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"aud_{secrets.token_hex(6)}",
+                actor_id,
+                actor_name,
+                action,
+                target_type,
+                target_id,
+                json.dumps(details),
+                utc_now(),
+            ),
+        )
+
+    def upsert_firebase_google_user(
+        self, firebase_uid: str, email: str, display_name: str, avatar_url: str = ""
+    ) -> dict[str, Any]:
+        """Sign in or register a student via verified Firebase Google Auth."""
+        email = (email or "").strip().lower()
+        display_name = (display_name or (email.split("@")[0] if email else "Campus Player")).strip()
+        now = utc_now()
+        is_new = False
+
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM users WHERE firebase_uid = ?", (firebase_uid,)
+                ).fetchone()
+                if not row and email:
+                    row = conn.execute(
+                        "SELECT * FROM users WHERE email = ? AND role = 'student'", (email,)
+                    ).fetchone()
+                    if row:
+                        conn.execute(
+                            "UPDATE users SET firebase_uid = ?, avatar_url = ? WHERE id = ?",
+                            (firebase_uid, avatar_url, row["id"]),
+                        )
+
+                if not row:
+                    is_new = True
+                    uid = f"usr_{secrets.token_hex(6)}"
+                    base_handle = (email.split("@")[0] if email else display_name.lower().replace(" ", ""))
+                    base_handle = "".join(ch for ch in base_handle if ch.isalnum() or ch in "._-")[:18] or "player"
+                    handle = base_handle
+                    suffix = 1
+                    while conn.execute("SELECT 1 FROM users WHERE handle = ?", (handle,)).fetchone():
+                        handle = f"{base_handle}{suffix}"
+                        suffix += 1
+
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            id, handle, firebase_uid, email, avatar_url, display_name,
+                            house, favorite_sport, role, password_hash, points, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'Campus General', 'Cricket', 'student', '', ?, ?)
+                        """,
+                        (uid, handle, firebase_uid, email, avatar_url, display_name, STARTING_POINTS, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
+                        VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, 'system', ?)
+                        """,
+                        (
+                            f"led_{secrets.token_hex(6)}",
+                            uid,
+                            STARTING_POINTS,
+                            STARTING_POINTS,
+                            "Welcome campus allocation (1,000 free pts)",
+                            now,
+                        ),
+                    )
+                    row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+                else:
+                    if avatar_url and avatar_url != row["avatar_url"]:
+                        conn.execute("UPDATE users SET avatar_url = ? WHERE id = ?", (avatar_url, row["id"]))
+                        row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        user = self._serialize_user(row)
+        if is_new:
+            self.broadcaster.publish("leaderboard_update", {"user_id": user["id"]})
+        return {"user": user, "token": self.create_token(user["id"], user["role"]), "is_new_user": is_new}
+
+    def register_student(
+        self,
+        handle: str,
+        display_name: str,
+        password: str,
+        house: str = "Campus General",
+        favorite_sport: str = "Cricket",
+    ) -> dict[str, Any]:
+        handle = handle.strip().lower()
+        display_name = display_name.strip()
+        house = house.strip() or "Campus General"
+        if not handle or len(handle) < 3:
+            raise ValueError("Campus ID / handle must be at least 3 characters.")
+        if not display_name:
+            raise ValueError("Display name is required.")
+        if not password or len(password) < 4:
+            raise ValueError("Password must be at least 4 characters.")
+        if favorite_sport not in SUPPORTED_SPORTS:
+            favorite_sport = "Cricket"
+
+        uid = f"usr_{secrets.token_hex(6)}"
+        now = utc_now()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                exists = conn.execute("SELECT id FROM users WHERE handle = ?", (handle,)).fetchone()
+                if exists:
+                    raise ValueError("That campus ID / handle is already registered.")
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        id, handle, display_name, house, favorite_sport, role,
+                        password_hash, points, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 'student', ?, ?, ?)
+                    """,
+                    (uid, handle, display_name, house, favorite_sport, hash_password(password), STARTING_POINTS, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
+                    VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, 'system', ?)
+                    """,
+                    (
+                        f"led_{secrets.token_hex(6)}",
+                        uid,
+                        STARTING_POINTS,
+                        STARTING_POINTS,
+                        "Welcome campus allocation (1,000 free pts)",
+                        now,
+                    ),
+                )
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        user = self._serialize_user(user_row)
+        self.broadcaster.publish("leaderboard_update", {"user_id": uid})
+        return {"user": user, "token": self.create_token(uid, "student")}
+
+    def student_login(self, handle: str, password: str) -> dict[str, Any]:
+        handle = handle.strip().lower()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE handle = ? AND role = 'student'", (handle,)
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row or not row["password_hash"] or not verify_password(password, row["password_hash"]):
+            raise PermissionError("Invalid campus ID or password.")
+        return {"user": self._serialize_user(row), "token": self.create_token(row["id"], row["role"])}
+
+    def admin_login(self, handle: str, password: str) -> dict[str, Any]:
+        handle = handle.strip().lower()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE handle = ? AND role = 'operator'", (handle,)
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row or not verify_password(password, row["password_hash"]):
+            raise PermissionError("Invalid operator credentials.")
+        return {"user": self._serialize_user(row), "token": self.create_token(row["id"], row["role"])}
+
+    def get_user(self, user_id: str) -> dict[str, Any] | None:
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            finally:
+                conn.close()
+        return self._serialize_user(row) if row else None
+
+    def update_preferences(
+        self,
+        user_id: str,
+        favorite_sport: str,
+        house: str | None = None,
+        display_name: str | None = None,
+    ) -> dict[str, Any]:
+        if favorite_sport not in SUPPORTED_SPORTS:
+            raise ValueError("Unsupported sport.")
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                if not cur:
+                    raise KeyError("User not found.")
+                new_house = house.strip() if (house is not None and house.strip()) else cur["house"]
+                new_name = (
+                    display_name.strip() if (display_name is not None and display_name.strip()) else cur["display_name"]
+                )
+                conn.execute(
+                    "UPDATE users SET favorite_sport = ?, house = ?, display_name = ? WHERE id = ?",
+                    (favorite_sport, new_house, new_name, user_id),
+                )
+                row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        return self._serialize_user(row)
+
+    def get_state_snapshot(self, current_user_id: str | None = None, include_operator: bool = False) -> dict[str, Any]:
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                matches = [
+                    self._serialize_match(r)
+                    for r in conn.execute(
+                        """
+                        SELECT * FROM matches
+                        ORDER BY CASE status WHEN 'LIVE' THEN 0 WHEN 'BREAK' THEN 1 WHEN 'UPCOMING' THEN 2 ELSE 3 END,
+                                 updated_at DESC
+                        """
+                    ).fetchall()
+                ]
+                counts_rows = conn.execute(
+                    """
+                    SELECT market_id, side, COUNT(*) AS cnt
+                    FROM predictions
+                    GROUP BY market_id, side
+                    """
+                ).fetchall()
+                counts_map: dict[str, dict[str, int]] = {}
+                for r in counts_rows:
+                    counts_map.setdefault(r["market_id"], {})[r["side"]] = int(r["cnt"])
+
+                markets = [
+                    self._serialize_market(r, counts_map.get(r["id"], {}))
+                    for r in conn.execute(
+                        """
+                        SELECT * FROM markets
+                        ORDER BY CASE status WHEN 'OPEN' THEN 0 WHEN 'LOCKED' THEN 1 WHEN 'SETTLED' THEN 2 ELSE 3 END,
+                                 updated_at DESC
+                        """
+                    ).fetchall()
+                ]
+                leaderboard_rows = conn.execute(
+                    """
+                    SELECT * FROM users
+                    WHERE role = 'student'
+                    ORDER BY points DESC, wins_count DESC, created_at ASC
+                    LIMIT 30
+                    """
+                ).fetchall()
+                leaderboard = [self._serialize_user(r) for r in leaderboard_rows]
+
+                user_data = None
+                user_predictions: list[dict[str, Any]] = []
+                user_ledger: list[dict[str, Any]] = []
+                operator_data: dict[str, Any] | None = None
+
+                if current_user_id:
+                    urow = conn.execute("SELECT * FROM users WHERE id = ?", (current_user_id,)).fetchone()
+                    if urow:
+                        user_data = self._serialize_user(urow)
+                        pred_rows = conn.execute(
+                            """
+                            SELECT p.*, m.question, m.sport, m.status AS market_status,
+                                   m.yes_pool, m.no_pool, m.outcome
+                            FROM predictions p
+                            JOIN markets m ON m.id = p.market_id
+                            WHERE p.user_id = ?
+                            ORDER BY p.locked_at DESC
+                            """,
+                            (current_user_id,),
+                        ).fetchall()
+                        for p in pred_rows:
+                            user_predictions.append(
+                                {
+                                    "id": p["id"],
+                                    "market_id": p["market_id"],
+                                    "question": p["question"],
+                                    "sport": p["sport"],
+                                    "market_status": p["market_status"],
+                                    "market_outcome": p["outcome"],
+                                    "yes_pool": round_pts(p["yes_pool"]),
+                                    "no_pool": round_pts(p["no_pool"]),
+                                    "side": p["side"],
+                                    "stake": round_pts(p["stake"]),
+                                    "status": p["status"],
+                                    "payout": round_pts(p["payout"]),
+                                    "net_profit": round_pts(p["net_profit"]),
+                                    "locked_at": p["locked_at"],
+                                    "settled_at": p["settled_at"],
+                                }
+                            )
+                        led_rows = conn.execute(
+                            "SELECT * FROM ledger WHERE user_id = ? ORDER BY created_at DESC LIMIT 60",
+                            (current_user_id,),
+                        ).fetchall()
+                        user_ledger = [dict(r) for r in led_rows]
+
+                        if include_operator and urow["role"] == "operator":
+                            all_users = [
+                                self._serialize_user(r)
+                                for r in conn.execute("SELECT * FROM users ORDER BY role DESC, points DESC").fetchall()
+                            ]
+                            all_preds = [
+                                dict(r)
+                                for r in conn.execute(
+                                    """
+                                    SELECT p.*, u.display_name, u.handle, m.question, m.sport
+                                    FROM predictions p
+                                    JOIN users u ON u.id = p.user_id
+                                    JOIN markets m ON m.id = p.market_id
+                                    ORDER BY p.locked_at DESC
+                                    LIMIT 120
+                                    """
+                                ).fetchall()
+                            ]
+                            audits = [
+                                dict(r)
+                                for r in conn.execute(
+                                    "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 60"
+                                ).fetchall()
+                            ]
+                            operator_data = {
+                                "users": all_users,
+                                "predictions": all_preds,
+                                "audit_logs": audits,
+                            }
+            finally:
+                conn.close()
+
+        result: dict[str, Any] = {
+            "sports": SUPPORTED_SPORTS,
+            "matches": matches,
+            "markets": markets,
+            "leaderboard": leaderboard,
+            "user": user_data,
+            "user_predictions": user_predictions,
+            "user_ledger": user_ledger,
+            "server_time": utc_now(),
+        }
+        if include_operator:
+            result["operator"] = operator_data
+        return result
+
+    def place_prediction(self, user_id: str, market_id: str, side: str, stake_raw: float | int) -> dict[str, Any]:
+        raw_side = (side or "").strip()
+        if not raw_side:
+            raise ValueError("Prediction choice is required.")
+        try:
+            stake = round_pts(float(stake_raw))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid stake amount.") from exc
+        if not math.isfinite(stake) or stake < MIN_STAKE:
+            raise ValueError(f"Minimum stake is {int(MIN_STAKE)} points.")
+
+        pred_id = f"prd_{secrets.token_hex(6)}"
+        now = utc_now()
+
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                if not user:
+                    raise KeyError("User not found.")
+                market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                if not market:
+                    raise KeyError("Market not found.")
+                if market["status"] != "OPEN":
+                    raise ValueError(f"Market is {market['status']} and no longer accepts new predictions.")
+                if round_pts(user["points"]) < stake:
+                    raise ValueError("Insufficient campus points for this stake.")
+
+                opt_labels = json.loads(market["options_json"] or '["YES", "NO"]')
+                matched_side = next((o for o in opt_labels if o.lower() == raw_side.lower()), None)
+                if not matched_side:
+                    raise ValueError(f"Invalid option '{raw_side}'. Valid options: {', '.join(opt_labels)}.")
+
+                pools = json.loads(market["pools_json"] or "{}")
+                if not pools and opt_labels == ["YES", "NO"]:
+                    pools = {"YES": round_pts(market["yes_pool"]), "NO": round_pts(market["no_pool"])}
+                for o in opt_labels:
+                    pools.setdefault(o, 0.0)
+                pools[matched_side] = round_pts(pools[matched_side] + stake)
+
+                new_balance = round_pts(user["points"] - stake)
+                new_yes = round_pts(pools.get("YES", pools.get(opt_labels[0], 0.0)))
+                new_no = round_pts(pools.get("NO", pools.get(opt_labels[1], 0.0) if len(opt_labels) > 1 else 0.0))
+
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET points = ?, total_staked = ?, predictions_count = predictions_count + 1
+                    WHERE id = ?
+                    """,
+                    (new_balance, round_pts(user["total_staked"] + stake), user_id),
+                )
+                conn.execute(
+                    "UPDATE markets SET yes_pool = ?, no_pool = ?, pools_json = ?, updated_at = ? WHERE id = ?",
+                    (new_yes, new_no, json.dumps(pools), now, market_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO predictions (
+                        id, market_id, user_id, side, stake, status,
+                        payout, net_profit, prev_streak, prev_best_streak, locked_at
+                    ) VALUES (?, ?, ?, ?, ?, 'LOCKED', 0.0, 0.0, ?, ?, ?)
+                    """,
+                    (pred_id, market_id, user_id, matched_side, stake, user["current_streak"], user["best_streak"], now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO ledger (
+                        id, user_id, market_id, prediction_id, tx_type, amount, balance_after, note, actor_id, created_at
+                    ) VALUES (?, ?, ?, ?, 'PREDICTION_STAKE', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"led_{secrets.token_hex(6)}",
+                        user_id,
+                        market_id,
+                        pred_id,
+                        -stake,
+                        new_balance,
+                        f"Locked {matched_side} prediction: {market['question'][:60]}",
+                        user_id,
+                        now,
+                    ),
+                )
+                pred_row = conn.execute("SELECT * FROM predictions WHERE id = ?", (pred_id,)).fetchone()
+                market_row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("market_update", {"market_id": market_id})
+        return {
+            "prediction": dict(pred_row),
+            "market": self._serialize_market(market_row),
+            "user": self._serialize_user(user_row),
+        }
+
+    def _require_operator(self, conn: sqlite3.Connection, actor_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (actor_id,)).fetchone()
+        if not row or row["role"] != "operator":
+            raise PermissionError("Operator privileges required.")
+        return row
+
+    def create_match(self, actor_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        sport = data.get("sport", "")
+        if sport not in SUPPORTED_SPORTS:
+            raise ValueError("Unsupported sport.")
+        title = (data.get("title") or "").strip()
+        team_a = (data.get("team_a") or "").strip()
+        team_b = (data.get("team_b") or "").strip()
+        if not title or not team_a or not team_b:
+            raise ValueError("Title, Team A, and Team B are required.")
+        status = (data.get("status") or "UPCOMING").upper()
+        if status not in ALLOWED_MATCH_STATUSES:
+            raise ValueError("Invalid match status.")
+
+        mid = f"mat_{secrets.token_hex(6)}"
+        now = utc_now()
+        player_stats = data.get("player_stats", [])
+        if not isinstance(player_stats, list):
+            player_stats = []
+
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                conn.execute(
+                    """
+                    INSERT INTO matches (
+                        id, sport, title, team_a, team_b, score_a, score_b,
+                        status, period_info, venue, start_time, commentary,
+                        player_stats_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mid,
+                        sport,
+                        title,
+                        team_a,
+                        team_b,
+                        str(data.get("score_a", "0")),
+                        str(data.get("score_b", "0")),
+                        status,
+                        str(data.get("period_info", "")),
+                        str(data.get("venue", "")),
+                        str(data.get("start_time", "")),
+                        str(data.get("commentary", "")),
+                        json.dumps(player_stats),
+                        now,
+                    ),
+                )
+                self._log_audit(conn, actor_id, "CREATE_MATCH", "match", mid, {"title": title, "sport": sport})
+                row = conn.execute("SELECT * FROM matches WHERE id = ?", (mid,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        match = self._serialize_match(row)
+        self.broadcaster.publish("match_update", {"match_id": mid})
+        return match
+
+    def update_match(self, actor_id: str, match_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                existing = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
+                if not existing:
+                    raise KeyError("Match not found.")
+
+                sport = data.get("sport", existing["sport"])
+                if sport not in SUPPORTED_SPORTS:
+                    raise ValueError("Unsupported sport.")
+                status = (data.get("status", existing["status"])).upper()
+                if status not in ALLOWED_MATCH_STATUSES:
+                    raise ValueError("Invalid match status.")
+
+                if "player_stats" in data and data["player_stats"] is not None:
+                    stats_json = json.dumps(data["player_stats"] if isinstance(data["player_stats"], list) else [])
+                else:
+                    stats_json = existing["player_stats_json"]
+
+                conn.execute(
+                    """
+                    UPDATE matches
+                    SET sport = ?, title = ?, team_a = ?, team_b = ?,
+                        score_a = ?, score_b = ?, status = ?, period_info = ?,
+                        venue = ?, start_time = ?, commentary = ?, player_stats_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        sport,
+                        str(data.get("title") or existing["title"]).strip(),
+                        str(data.get("team_a") or existing["team_a"]).strip(),
+                        str(data.get("team_b") or existing["team_b"]).strip(),
+                        str(data["score_a"]) if data.get("score_a") is not None else existing["score_a"],
+                        str(data["score_b"]) if data.get("score_b") is not None else existing["score_b"],
+                        status,
+                        str(data["period_info"]) if data.get("period_info") is not None else existing["period_info"],
+                        str(data["venue"]) if data.get("venue") is not None else existing["venue"],
+                        str(data["start_time"]) if data.get("start_time") is not None else existing["start_time"],
+                        str(data["commentary"]) if data.get("commentary") is not None else existing["commentary"],
+                        stats_json,
+                        now,
+                        match_id,
+                    ),
+                )
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "UPDATE_MATCH_SCORE",
+                    "match",
+                    match_id,
+                    {
+                        "score_a": str(data.get("score_a", existing["score_a"])),
+                        "score_b": str(data.get("score_b", existing["score_b"])),
+                        "status": status,
+                    },
+                )
+                row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        match = self._serialize_match(row)
+        self.broadcaster.publish("match_update", {"match_id": match_id})
+        return match
+
+    def create_market(self, actor_id: str, data: dict[str, Any]) -> dict[str, Any]:
+        sport = data.get("sport", "")
+        if sport not in SUPPORTED_SPORTS:
+            raise ValueError("Unsupported sport.")
+        question = (data.get("question") or "").strip()
+        if not question:
+            raise ValueError("Market question is required.")
+        options = self._normalize_options(data.get("options"))
+        pools_init = {o: 0.0 for o in options}
+        match_id = data.get("match_id") or None
+        context_note = (data.get("context_note") or "").strip()
+        mk_id = f"mkt_{secrets.token_hex(6)}"
+        now = utc_now()
+
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                if match_id:
+                    m_exists = conn.execute("SELECT id FROM matches WHERE id = ?", (match_id,)).fetchone()
+                    if not m_exists:
+                        raise KeyError("Linked match not found.")
+                conn.execute(
+                    """
+                    INSERT INTO markets (
+                        id, match_id, sport, question, context_note, options_json, pools_json, status,
+                        created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
+                    """,
+                    (
+                        mk_id,
+                        match_id,
+                        sport,
+                        question,
+                        context_note,
+                        json.dumps(options),
+                        json.dumps(pools_init),
+                        actor_id,
+                        now,
+                        now,
+                    ),
+                )
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "CREATE_MARKET",
+                    "market",
+                    mk_id,
+                    {"question": question, "sport": sport, "options": options},
+                )
+                row = conn.execute("SELECT * FROM markets WHERE id = ?", (mk_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        market = self._serialize_market(row)
+        self.broadcaster.publish("market_update", {"market_id": mk_id})
+        return market
+
+    def set_market_lock(self, actor_id: str, market_id: str, lock: bool) -> dict[str, Any]:
+        now = utc_now()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                if not market:
+                    raise KeyError("Market not found.")
+                if market["status"] in ("SETTLED", "VOIDED"):
+                    raise ValueError("Reverse settlement first before reopening or locking a settled market.")
+                target_status = "LOCKED" if lock else "OPEN"
+                conn.execute(
+                    "UPDATE markets SET status = ?, updated_at = ? WHERE id = ?",
+                    (target_status, now, market_id),
+                )
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "LOCK_MARKET" if lock else "REOPEN_MARKET",
+                    "market",
+                    market_id,
+                    {"from": market["status"], "to": target_status},
+                )
+                row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("market_update", {"market_id": market_id})
+        return self._serialize_market(row)
+
+    def edit_market(
+        self,
+        actor_id: str,
+        market_id: str,
+        question: str,
+        context_note: str,
+        options: list[str] | None = None,
+    ) -> dict[str, Any]:
+        question = question.strip()
+        if not question:
+            raise ValueError("Question cannot be empty.")
+        now = utc_now()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                if not market:
+                    raise KeyError("Market not found.")
+
+                cur_opts = json.loads(market["options_json"] or '["YES", "NO"]')
+                cur_pools = json.loads(market["pools_json"] or "{}")
+                if not cur_pools and cur_opts == ["YES", "NO"]:
+                    cur_pools = {"YES": round_pts(market["yes_pool"]), "NO": round_pts(market["no_pool"])}
+
+                if options is not None:
+                    new_opts = self._normalize_options(options)
+                    for old_opt in cur_opts:
+                        if round_pts(cur_pools.get(old_opt, 0.0)) > 0 and old_opt not in new_opts:
+                            raise ValueError(f"Cannot remove '{old_opt}' because predictions are already locked on it.")
+                    new_pools = {opt: round_pts(cur_pools.get(opt, 0.0)) for opt in new_opts}
+                    new_yes = round_pts(new_pools.get("YES", new_pools.get(new_opts[0], 0.0)))
+                    new_no = round_pts(new_pools.get("NO", new_pools.get(new_opts[1], 0.0)))
+                    conn.execute(
+                        """
+                        UPDATE markets
+                        SET question = ?, context_note = ?, options_json = ?, pools_json = ?,
+                            yes_pool = ?, no_pool = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (question, context_note.strip(), json.dumps(new_opts), json.dumps(new_pools), new_yes, new_no, now, market_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE markets SET question = ?, context_note = ?, updated_at = ? WHERE id = ?",
+                        (question, context_note.strip(), now, market_id),
+                    )
+                self._log_audit(conn, actor_id, "EDIT_MARKET", "market", market_id, {"question": question})
+                row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        self.broadcaster.publish("market_update", {"market_id": market_id})
+        return self._serialize_market(row)
+
+    def settle_market(self, actor_id: str, market_id: str, outcome: str, note: str = "") -> dict[str, Any]:
+        raw_outcome = (outcome or "").strip()
+        if not raw_outcome:
+            raise ValueError("Settlement outcome is required.")
+
+        batch_id = f"batch_{secrets.token_hex(6)}"
+        now = utc_now()
+
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                if not market:
+                    raise KeyError("Market not found.")
+                if market["status"] not in ("OPEN", "LOCKED"):
+                    raise ValueError(f"Market is already {market['status']}. Reverse settlement first to re-settle.")
+
+                opt_labels = json.loads(market["options_json"] or '["YES", "NO"]')
+                if raw_outcome.upper() == "VOID":
+                    outcome_val = "VOID"
+                else:
+                    outcome_val = next((o for o in opt_labels if o.lower() == raw_outcome.lower()), None)
+                    if not outcome_val:
+                        raise ValueError(f"Outcome must be VOID or one of: {', '.join(opt_labels)}.")
+
+                preds = conn.execute(
+                    "SELECT * FROM predictions WHERE market_id = ? AND status = 'LOCKED' ORDER BY locked_at ASC",
+                    (market_id,),
+                ).fetchall()
+
+                if outcome_val == "VOID":
+                    settlement_mode = "VOID_REFUND"
+                    settlement_note = note.strip() or "Market voided/abandoned — 1.0x stake refunded"
+                    for p in preds:
+                        stake = round_pts(p["stake"])
+                        u = conn.execute("SELECT * FROM users WHERE id = ?", (p["user_id"],)).fetchone()
+                        new_bal = round_pts(u["points"] + stake)
+                        conn.execute("UPDATE users SET points = ? WHERE id = ?", (new_bal, p["user_id"]))
+                        conn.execute(
+                            "UPDATE predictions SET status = 'REFUNDED', payout = ?, net_profit = 0.0, settled_at = ? WHERE id = ?",
+                            (stake, now, p["id"]),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO ledger (
+                                id, user_id, market_id, prediction_id, batch_id, tx_type,
+                                amount, balance_after, note, actor_id, created_at
+                            ) VALUES (?, ?, ?, ?, ?, 'VOID_REFUND', ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                f"led_{secrets.token_hex(6)}",
+                                p["user_id"],
+                                market_id,
+                                p["id"],
+                                batch_id,
+                                stake,
+                                new_bal,
+                                settlement_note,
+                                actor_id,
+                                now,
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        UPDATE markets
+                        SET status = 'VOIDED', outcome = 'VOID', settlement_batch_id = ?,
+                            settlement_note = ?, settled_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (batch_id, settlement_note, now, now, market_id),
+                    )
+                else:
+                    total_win_pool = round_pts(sum(p["stake"] for p in preds if p["side"] == outcome_val))
+                    total_lose_pool = round_pts(sum(p["stake"] for p in preds if p["side"] != outcome_val))
+                    is_unopposed = (total_lose_pool == 0.0) or (total_win_pool == 0.0)
+
+                    if is_unopposed and len(preds) > 0:
+                        settlement_mode = "UNOPPOSED_REFUND"
+                        default_msg = (
+                            "Unopposed pool (0 pts on losing side) — 1.0x stake refunded"
+                            if total_lose_pool == 0.0
+                            else "Zero points on winning side — 1.0x stake refunded"
+                        )
+                        settlement_note = note.strip() or default_msg
+                        for p in preds:
+                            stake = round_pts(p["stake"])
+                            u = conn.execute("SELECT * FROM users WHERE id = ?", (p["user_id"],)).fetchone()
+                            new_bal = round_pts(u["points"] + stake)
+                            conn.execute("UPDATE users SET points = ? WHERE id = ?", (new_bal, p["user_id"]))
+                            conn.execute(
+                                "UPDATE predictions SET status = 'REFUNDED', payout = ?, net_profit = 0.0, settled_at = ? WHERE id = ?",
+                                (stake, now, p["id"]),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO ledger (
+                                    id, user_id, market_id, prediction_id, batch_id, tx_type,
+                                    amount, balance_after, note, actor_id, created_at
+                                ) VALUES (?, ?, ?, ?, ?, 'UNOPPOSED_REFUND', ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    f"led_{secrets.token_hex(6)}",
+                                    p["user_id"],
+                                    market_id,
+                                    p["id"],
+                                    batch_id,
+                                    stake,
+                                    new_bal,
+                                    settlement_note,
+                                    actor_id,
+                                    now,
+                                ),
+                            )
+                    else:
+                        settlement_mode = "MODEL_B_SPLIT"
+                        settlement_note = note.strip() or f"Settled {outcome_val} · 100% losing pool split proportionally"
+                        for p in preds:
+                            stake = round_pts(p["stake"])
+                            u = conn.execute("SELECT * FROM users WHERE id = ?", (p["user_id"],)).fetchone()
+                            prev_streak = u["current_streak"]
+                            prev_best = u["best_streak"]
+                            if p["side"] == outcome_val:
+                                payout = round_pts(stake + ((stake / total_win_pool) * total_lose_pool))
+                                net_profit = round_pts(payout - stake)
+                                new_bal = round_pts(u["points"] + payout)
+                                new_streak = prev_streak + 1
+                                new_best = max(prev_best, new_streak)
+                                conn.execute(
+                                    """
+                                    UPDATE users
+                                    SET points = ?, total_won = ?, wins_count = wins_count + 1,
+                                        current_streak = ?, best_streak = ?
+                                    WHERE id = ?
+                                    """,
+                                    (new_bal, round_pts(u["total_won"] + payout), new_streak, new_best, p["user_id"]),
+                                )
+                                conn.execute(
+                                    """
+                                    UPDATE predictions
+                                    SET status = 'WON', payout = ?, net_profit = ?,
+                                        prev_streak = ?, prev_best_streak = ?, settled_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (payout, net_profit, prev_streak, prev_best, now, p["id"]),
+                                )
+                                conn.execute(
+                                    """
+                                    INSERT INTO ledger (
+                                        id, user_id, market_id, prediction_id, batch_id, tx_type,
+                                        amount, balance_after, note, actor_id, created_at
+                                    ) VALUES (?, ?, ?, ?, ?, 'SETTLEMENT_PAYOUT', ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        f"led_{secrets.token_hex(6)}",
+                                        p["user_id"],
+                                        market_id,
+                                        p["id"],
+                                        batch_id,
+                                        payout,
+                                        new_bal,
+                                        f"Won {outcome_val} ({round(payout / stake, 2)}x): {market['question'][:50]}",
+                                        actor_id,
+                                        now,
+                                    ),
+                                )
+                            else:
+                                conn.execute("UPDATE users SET current_streak = 0 WHERE id = ?", (p["user_id"],))
+                                conn.execute(
+                                    """
+                                    UPDATE predictions
+                                    SET status = 'LOST', payout = 0.0, net_profit = ?,
+                                        prev_streak = ?, prev_best_streak = ?, settled_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (-stake, prev_streak, prev_best, now, p["id"]),
+                                )
+
+                    conn.execute(
+                        """
+                        UPDATE markets
+                        SET status = 'SETTLED', outcome = ?, settlement_batch_id = ?,
+                            settlement_note = ?, settled_at = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (outcome_val, batch_id, settlement_note, now, now, market_id),
+                    )
+
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "SETTLE_MARKET",
+                    "market",
+                    market_id,
+                    {
+                        "outcome": outcome_val,
+                        "mode": settlement_mode,
+                        "batch_id": batch_id,
+                        "predictions_count": len(preds),
+                        "note": settlement_note,
+                    },
+                )
+                row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("market_update", {"market_id": market_id, "settled": True})
+        return self._serialize_market(row)
+
+    def reverse_settlement(self, actor_id: str, market_id: str, reopen: bool = False, reason: str = "") -> dict[str, Any]:
+        now = utc_now()
+        reason = reason.strip() or "Operator reversed mistaken settlement"
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                market = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                if not market:
+                    raise KeyError("Market not found.")
+                if market["status"] not in ("SETTLED", "VOIDED"):
+                    raise ValueError("Only SETTLED or VOIDED markets can be reversed.")
+
+                batch_id = market["settlement_batch_id"]
+                rolled_back_total = 0.0
+                rolled_back_count = 0
+
+                if batch_id:
+                    payout_rows = conn.execute(
+                        """
+                        SELECT * FROM ledger
+                        WHERE batch_id = ? AND tx_type IN ('SETTLEMENT_PAYOUT', 'UNOPPOSED_REFUND', 'VOID_REFUND')
+                        ORDER BY created_at DESC
+                        """,
+                        (batch_id,),
+                    ).fetchall()
+                    for lrow in payout_rows:
+                        amount = round_pts(lrow["amount"])
+                        u = conn.execute("SELECT * FROM users WHERE id = ?", (lrow["user_id"],)).fetchone()
+                        if not u:
+                            continue
+                        new_bal = round_pts(u["points"] - amount)
+                        if lrow["tx_type"] == "SETTLEMENT_PAYOUT":
+                            new_won = max(0.0, round_pts(u["total_won"] - amount))
+                            new_wins = max(0, u["wins_count"] - 1)
+                        else:
+                            new_won = round_pts(u["total_won"])
+                            new_wins = u["wins_count"]
+
+                        conn.execute(
+                            "UPDATE users SET points = ?, total_won = ?, wins_count = ? WHERE id = ?",
+                            (new_bal, new_won, new_wins, lrow["user_id"]),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO ledger (
+                                id, user_id, market_id, prediction_id, batch_id, tx_type,
+                                amount, balance_after, note, actor_id, created_at
+                            ) VALUES (?, ?, ?, ?, ?, 'SETTLEMENT_ROLLBACK', ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                f"led_{secrets.token_hex(6)}",
+                                lrow["user_id"],
+                                market_id,
+                                lrow["prediction_id"],
+                                batch_id,
+                                -amount,
+                                new_bal,
+                                f"Rollback ({reason}): {market['question'][:45]}",
+                                actor_id,
+                                now,
+                            ),
+                        )
+                        rolled_back_total = round_pts(rolled_back_total + amount)
+                        rolled_back_count += 1
+
+                preds = conn.execute("SELECT * FROM predictions WHERE market_id = ?", (market_id,)).fetchall()
+                for p in preds:
+                    if p["status"] in ("WON", "LOST"):
+                        conn.execute(
+                            "UPDATE users SET current_streak = ?, best_streak = ? WHERE id = ?",
+                            (p["prev_streak"], p["prev_best_streak"], p["user_id"]),
+                        )
+                conn.execute(
+                    """
+                    UPDATE predictions
+                    SET status = 'LOCKED', payout = 0.0, net_profit = 0.0, settled_at = NULL
+                    WHERE market_id = ?
+                    """,
+                    (market_id,),
+                )
+
+                target_status = "OPEN" if reopen else "LOCKED"
+                conn.execute(
+                    """
+                    UPDATE markets
+                    SET status = ?, outcome = NULL, settlement_batch_id = NULL,
+                        settlement_note = ?, settled_at = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (target_status, f"Reversed ({reason})", now, market_id),
+                )
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "REVERSE_SETTLEMENT",
+                    "market",
+                    market_id,
+                    {
+                        "previous_outcome": market["outcome"],
+                        "batch_id": batch_id,
+                        "reopened": reopen,
+                        "rolled_back_count": rolled_back_count,
+                        "rolled_back_total": rolled_back_total,
+                        "reason": reason,
+                    },
+                )
+                row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("market_update", {"market_id": market_id, "reversed": True})
+        return self._serialize_market(row)
+
+    def adjust_user_balance(self, actor_id: str, target_user_id: str, delta_raw: float | int, reason: str) -> dict[str, Any]:
+        try:
+            delta = round_pts(float(delta_raw))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid point adjustment.") from exc
+        if not math.isfinite(delta) or delta == 0.0:
+            raise ValueError("Adjustment amount must be non-zero.")
+        reason = reason.strip()
+        if not reason:
+            raise ValueError("Audit reason is required for balance adjustments.")
+
+        now = utc_now()
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._require_operator(conn, actor_id)
+                u = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+                if not u:
+                    raise KeyError("Target user not found.")
+                new_bal = round_pts(u["points"] + delta)
+                if new_bal < 0:
+                    raise ValueError("Resulting balance cannot be negative.")
+                conn.execute("UPDATE users SET points = ? WHERE id = ?", (new_bal, target_user_id))
+                conn.execute(
+                    """
+                    INSERT INTO ledger (
+                        id, user_id, tx_type, amount, balance_after, note, actor_id, created_at
+                    ) VALUES (?, ?, 'OPERATOR_ADJUSTMENT', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"led_{secrets.token_hex(6)}",
+                        target_user_id,
+                        delta,
+                        new_bal,
+                        f"Operator adjustment: {reason}",
+                        actor_id,
+                        now,
+                    ),
+                )
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "ADJUST_BALANCE",
+                    "user",
+                    target_user_id,
+                    {"delta": delta, "new_balance": new_bal, "reason": reason},
+                )
+                updated = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        self.broadcaster.publish("leaderboard_update", {"user_id": target_user_id})
+        return self._serialize_user(updated)

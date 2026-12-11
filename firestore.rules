@@ -1,0 +1,247 @@
+rules_version = '2';
+
+// CampusArena — Strict Firebase Firestore Security Rules
+// Hosted on https://adityalabs.online
+// Enforces:
+//   1. Zero-Cash onboarding (exact 1,000 free virtual points on signup; no deposits/withdrawals)
+//   2. Model B shared-pool integrity (atomic prediction + user balance + market pool verification)
+//   3. Asymmetric locking (students cannot edit/cancel confirmed predictions; operators have full reversible override)
+//   4. Immutable financial ledger & operator audit trail
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helper Functions ----------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOperator() {
+      return isSignedIn() && (
+        request.auth.token.operator == true ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'operator'
+        )
+      );
+    }
+
+    function isValidSport(sport) {
+      return sport in [
+        'Cricket',
+        'Football',
+        'Badminton',
+        'Carrom',
+        'Chess',
+        'Kho Kho',
+        'Volleyball',
+        'Table Tennis'
+      ];
+    }
+
+    function isValidNewPrediction(predId, pred) {
+      return pred.userId == request.auth.uid
+        && pred.status == 'LOCKED'
+        && pred.side in ['YES', 'NO']
+        && pred.stake is number
+        && pred.stake >= 10
+        && pred.payout == 0
+        && pred.netProfit == 0
+        && pred.marketId is string
+        && exists(/databases/$(database)/documents/markets/$(pred.marketId))
+        && get(/databases/$(database)/documents/markets/$(pred.marketId)).data.status == 'OPEN';
+    }
+
+    function isValidUserPredictionDebit(userId) {
+      let predId = request.resource.data.lastPredictionId;
+      let newPred = getAfter(/databases/$(database)/documents/predictions/$(predId)).data;
+      return predId is string
+        && !exists(/databases/$(database)/documents/predictions/$(predId))
+        && existsAfter(/databases/$(database)/documents/predictions/$(predId))
+        && isValidNewPrediction(predId, newPred)
+        && request.resource.data.points >= 0
+        && request.resource.data.points == resource.data.points - newPred.stake
+        && request.resource.data.totalStaked == resource.data.totalStaked + newPred.stake
+        && request.resource.data.predictionsCount == resource.data.predictionsCount + 1;
+    }
+
+    function isValidMarketPredictionIncrement(marketId) {
+      let predId = request.resource.data.lastPredictionId;
+      let newPred = getAfter(/databases/$(database)/documents/predictions/$(predId)).data;
+      return predId is string
+        && !exists(/databases/$(database)/documents/predictions/$(predId))
+        && existsAfter(/databases/$(database)/documents/predictions/$(predId))
+        && newPred.marketId == marketId
+        && isValidNewPrediction(predId, newPred)
+        && (
+          (
+            newPred.side == 'YES'
+            && request.resource.data.yesPool == resource.data.yesPool + newPred.stake
+            && request.resource.data.noPool == resource.data.noPool
+            && request.resource.data.yesBackers == resource.data.yesBackers + 1
+            && request.resource.data.noBackers == resource.data.noBackers
+          ) || (
+            newPred.side == 'NO'
+            && request.resource.data.noPool == resource.data.noPool + newPred.stake
+            && request.resource.data.yesPool == resource.data.yesPool
+            && request.resource.data.noBackers == resource.data.noBackers + 1
+            && request.resource.data.yesBackers == resource.data.yesBackers
+          )
+        );
+    }
+
+    // ---------- Users Collection ----------
+    // Every new student starts strictly with 1,000 free virtual points and role == 'student'.
+    // Students cannot alter their points or role directly; only atomic prediction transactions
+    // or verified operators may adjust balances.
+
+    match /users/{userId} {
+      allow read: if isSignedIn();
+
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'student'
+        && request.resource.data.points == 1000
+        && request.resource.data.totalStaked == 0
+        && request.resource.data.totalWon == 0
+        && request.resource.data.predictionsCount == 0
+        && request.resource.data.winsCount == 0
+        && request.resource.data.currentStreak == 0
+        && request.resource.data.bestStreak == 0
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 2
+        && request.resource.data.displayName.size() <= 60
+        && request.resource.data.handle is string
+        && request.resource.data.handle.size() >= 3
+        && request.resource.data.house is string
+        && isValidSport(request.resource.data.favoriteSport);
+
+      allow update: if isOperator() || (
+        isOwner(userId)
+        && request.resource.data.role == resource.data.role
+        && (
+          // Case 1: Personal profile preference updates only (never points/role/stats)
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['displayName', 'house', 'favoriteSport', 'updatedAt'])
+          ||
+          // Case 2: Atomic prediction placement deducting exact stake into a brand-new LOCKED prediction
+          (
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['points', 'totalStaked', 'predictionsCount', 'lastPredictionId', 'updatedAt'])
+            && isValidUserPredictionDebit(userId)
+          )
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // ---------- Matches (Live Scores & Player Stats across 8 Sports) ----------
+    // Publicly readable; only Operators can create or edit live scores, statuses, and player stats.
+
+    match /matches/{matchId} {
+      allow read: if true;
+
+      allow create, update: if isOperator()
+        && isValidSport(request.resource.data.sport)
+        && request.resource.data.status in ['UPCOMING', 'LIVE', 'BREAK', 'COMPLETED']
+        && request.resource.data.title is string
+        && request.resource.data.teamA is string
+        && request.resource.data.teamB is string;
+
+      allow delete: if isOperator();
+    }
+
+    // ---------- Prediction Markets (Model B Shared-Pool Yes/No) ----------
+    // Only Operators can create, lock, reopen, settle, void, or reverse-settle markets.
+    // Students can only increment yesPool/noPool atomically while placing a valid LOCKED prediction.
+
+    match /markets/{marketId} {
+      allow read: if true;
+
+      allow create: if isOperator()
+        && isValidSport(request.resource.data.sport)
+        && request.resource.data.status == 'OPEN'
+        && request.resource.data.yesPool == 0
+        && request.resource.data.noPool == 0
+        && request.resource.data.question is string
+        && request.resource.data.question.size() >= 5;
+
+      allow update: if isOperator() || (
+        isSignedIn()
+        && resource.data.status == 'OPEN'
+        && request.resource.data.status == 'OPEN'
+        && request.resource.data.outcome == resource.data.outcome
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['yesPool', 'noPool', 'yesBackers', 'noBackers', 'lastPredictionId', 'updatedAt'])
+        && isValidMarketPredictionIncrement(marketId)
+      );
+
+      allow delete: if isOperator();
+    }
+
+    // ---------- Predictions (Asymmetric Locking) ----------
+    // Students can CREATE a locked prediction on an OPEN market in an atomic batch.
+    // Students can NEVER update, edit, or delete a prediction once confirmed.
+    // Operators have full override rights for settlement, voiding, and settlement rollback.
+
+    match /predictions/{predId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidNewPrediction(predId, request.resource.data)
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastPredictionId == predId
+        && existsAfter(/databases/$(database)/documents/markets/$(request.resource.data.marketId))
+        && getAfter(/databases/$(database)/documents/markets/$(request.resource.data.marketId)).data.lastPredictionId == predId;
+
+      allow update, delete: if isOperator();
+    }
+
+    // ---------- Immutable Points Ledger ----------
+    // Strictly append-only. Even settlement rollbacks append compensating entries rather than mutating history.
+
+    match /ledger/{ledgerId} {
+      allow read: if isOperator() || (isSignedIn() && resource.data.userId == request.auth.uid);
+
+      allow create: if isOperator() || (
+        isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && (
+          (
+            request.resource.data.txType == 'WELCOME_BONUS'
+            && request.resource.data.amount == 1000
+            && request.resource.data.balanceAfter == 1000
+            && !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+          )
+          ||
+          (
+            request.resource.data.txType == 'PREDICTION_STAKE'
+            && request.resource.data.predictionId is string
+            && existsAfter(/databases/$(database)/documents/predictions/$(request.resource.data.predictionId))
+            && getAfter(/databases/$(database)/documents/predictions/$(request.resource.data.predictionId)).data.userId == request.auth.uid
+            && request.resource.data.amount == -getAfter(/databases/$(database)/documents/predictions/$(request.resource.data.predictionId)).data.stake
+          )
+        )
+      );
+
+      allow update, delete: if false;
+    }
+
+    // ---------- Operator Audit Logs ----------
+    match /audit_logs/{logId} {
+      allow read, create: if isOperator();
+      allow update, delete: if false;
+    }
+
+    // ---------- Deny Everything Else ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
