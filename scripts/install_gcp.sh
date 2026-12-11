@@ -21,6 +21,7 @@ main() {
     local BACKUP_DIR="${BACKUP_DIR:-/var/backups/campusarena}"
     local APP_PORT="${APP_PORT:-8000}"
     local DOMAIN="${DOMAIN:-}"
+    local INCLUDE_WWW="${INCLUDE_WWW:-false}"
     local ENABLE_NGINX="${ENABLE_NGINX:-true}"
     local ENABLE_SSL="${ENABLE_SSL:-false}"
     local SSL_EMAIL="${SSL_EMAIL:-}"
@@ -45,6 +46,8 @@ main() {
                 APP_PORT="$2"; shift 2 ;;
             --domain)
                 DOMAIN="$2"; shift 2 ;;
+            --www)
+                INCLUDE_WWW="true"; shift ;;
             --no-nginx)
                 ENABLE_NGINX="false"; shift ;;
             --ssl)
@@ -69,6 +72,7 @@ Options:
   --backup-dir PATH         Backup directory (default: $BACKUP_DIR)
   --port PORT               Internal uvicorn port (default: $APP_PORT)
   --domain DOMAIN           Public domain name for Nginx (e.g. adityalabs.online)
+  --www                     Also configure and issue SSL for www.<domain>
   --no-nginx                Skip Nginx setup and expose uvicorn directly on --port
   --ssl                     Enable HTTPS via Let's Encrypt Certbot (requires --domain)
   --ssl-email EMAIL         Email for Certbot registration (implies --ssl)
@@ -89,6 +93,16 @@ EOF
     ok()   { printf "\033[1;32m[OK]\033[0m   %s\n" "$*"; }
     warn() { printf "\033[1;33m[WARN]\033[0m %s\n" "$*"; }
     err()  { printf "\033[1;31m[ERR]\033[0m  %s\n" "$*" >&2; }
+
+    normalize_domain() {
+        local d="$1"
+        d="$(printf "%s" "$d" | tr '[:upper:]' '[:lower:]' | xargs)"
+        d="${d#https://}"
+        d="${d#http://}"
+        d="${d%%/*}"
+        d="${d%%:*}"
+        printf "%s" "$d"
+    }
 
     prompt_if_tty() {
         local var_name="$1"
@@ -114,6 +128,52 @@ EOF
         printf -v "$var_name" "%s" "$reply"
     }
 
+    append_allowed_origins() {
+        local env_file="$1"
+        shift
+        local new_origins=("$@")
+        [[ -f "$env_file" ]] || return 0
+
+        local current_line current_val
+        current_line="$(grep -E "^CAMPUS_ARENA_ALLOWED_ORIGINS=" "$env_file" | tail -n 1 || true)"
+        if [[ -z "$current_line" ]]; then
+            local joined
+            joined="$(IFS=,; echo "${new_origins[*]}")"
+            printf "\nCAMPUS_ARENA_ALLOWED_ORIGINS=%s\n" "$joined" >>"$env_file"
+            return 0
+        fi
+
+        current_val="${current_line#CAMPUS_ARENA_ALLOWED_ORIGINS=}"
+        local updated="$current_val"
+        local changed="false"
+        for origin in "${new_origins[@]}"; do
+            if [[ ",${updated}," != *",${origin},"* ]]; then
+                updated="${updated:+${updated},}${origin}"
+                changed="true"
+            fi
+        done
+
+        if [[ "$changed" == "true" ]]; then
+            python3 - "$env_file" "$updated" <<'PY'
+import sys
+path, new_val = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+out = []
+replaced = False
+for line in lines:
+    if line.startswith("CAMPUS_ARENA_ALLOWED_ORIGINS=") and not replaced:
+        out.append(f"CAMPUS_ARENA_ALLOWED_ORIGINS={new_val}\n")
+        replaced = True
+    else:
+        out.append(line)
+with open(path, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
+            ok "Updated CAMPUS_ARENA_ALLOWED_ORIGINS in $env_file."
+        fi
+    }
+
     # --- Pre-flight checks ---
     if [[ "$EUID" -ne 0 ]]; then
         err "Please run this script as root or with sudo: sudo bash $0"
@@ -125,23 +185,70 @@ EOF
         exit 1
     fi
 
-    # Optional interactive configuration if flags weren't provided
+    # Detect GCP External IP early so we can show it in domain/DNS prompts
+    local EXTERNAL_IP=""
+    EXTERNAL_IP="$(curl -fsS --max-time 2 -H "Metadata-Flavor: Google" \
+        "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip" 2>/dev/null || true)"
+    if [[ -z "$EXTERNAL_IP" ]]; then
+        EXTERNAL_IP="$(curl -fsS --max-time 3 https://ifconfig.me 2>/dev/null || true)"
+    fi
+
+    # --- Interactive Domain, HTTPS SSL & Operator Setup ---
+    if [[ -n "$DOMAIN" ]]; then
+        DOMAIN="$(normalize_domain "$DOMAIN")"
+    fi
+
     if [[ "$NON_INTERACTIVE" != "true" ]] && [[ -e /dev/tty ]]; then
-        if [[ -z "$DOMAIN" ]]; then
-            prompt_if_tty DOMAIN "Public domain name (leave blank to use VM IP over HTTP): " ""
+        if [[ -z "$DOMAIN" ]] && [[ "$ENABLE_NGINX" == "true" ]]; then
+            echo "" >/dev/tty
+            echo "------------------------------------------------------------------" >/dev/tty
+            echo " Domain & HTTPS Setup" >/dev/tty
+            if [[ -n "$EXTERNAL_IP" ]]; then
+                echo " This VM's external IP is: ${EXTERNAL_IP}" >/dev/tty
+                echo " Point your domain's DNS A record to ${EXTERNAL_IP} for HTTPS." >/dev/tty
+            fi
+            echo "------------------------------------------------------------------" >/dev/tty
+            prompt_if_tty DOMAIN "Enter your domain name (e.g. adityalabs.online, or Enter for IP-only): " ""
+            DOMAIN="$(normalize_domain "$DOMAIN")"
         fi
-        if [[ -n "$DOMAIN" ]] && [[ "$ENABLE_NGINX" == "true" ]] && [[ "$ENABLE_SSL" != "true" ]]; then
-            local ssl_choice=""
-            prompt_if_tty ssl_choice "Set up free HTTPS SSL with Let's Encrypt for $DOMAIN now? [y/N]: " "n"
-            if [[ "$ssl_choice" =~ ^[Yy]$ ]]; then
-                ENABLE_SSL="true"
-                if [[ -z "$SSL_EMAIL" ]]; then
-                    prompt_if_tty SSL_EMAIL "Email address for Let's Encrypt notifications: " ""
+
+        if [[ -n "$DOMAIN" ]] && [[ "$ENABLE_NGINX" == "true" ]]; then
+            if [[ "$INCLUDE_WWW" != "true" ]] && [[ "$DOMAIN" != www.* ]]; then
+                local www_choice=""
+                prompt_if_tty www_choice "Also include www.${DOMAIN} (must have DNS A record)? [y/N]: " "n"
+                if [[ "$www_choice" =~ ^[Yy]$ ]]; then
+                    INCLUDE_WWW="true"
                 fi
             fi
+
+            if [[ "$ENABLE_SSL" != "true" ]]; then
+                local ssl_choice=""
+                prompt_if_tty ssl_choice "Issue a free Let's Encrypt SSL certificate for ${DOMAIN} (HTTPS)? [Y/n]: " "y"
+                if [[ "$ssl_choice" =~ ^[Yy]$ ]]; then
+                    ENABLE_SSL="true"
+                fi
+            fi
+
+            if [[ "$ENABLE_SSL" == "true" ]] && [[ -z "$SSL_EMAIL" ]]; then
+                prompt_if_tty SSL_EMAIL "Email for Let's Encrypt expiry notices (optional, Enter to skip): " ""
+            fi
         fi
+
         if [[ -z "$OPERATOR_PASSWORD" ]] && [[ ! -f "$APP_DIR/.env" ]]; then
             prompt_if_tty OPERATOR_PASSWORD "Operator (/admin) password (leave blank to auto-generate a strong password): " "" true
+        fi
+    fi
+
+    if [[ "$ENABLE_SSL" == "true" ]] && [[ -z "$DOMAIN" ]]; then
+        err "--ssl requires a domain name (--domain yourdomain.com)."
+        exit 1
+    fi
+
+    local DOMAINS=()
+    if [[ -n "$DOMAIN" ]]; then
+        DOMAINS+=("$DOMAIN")
+        if [[ "$INCLUDE_WWW" == "true" ]] && [[ "$DOMAIN" != www.* ]]; then
+            DOMAINS+=("www.${DOMAIN}")
         fi
     fi
 
@@ -195,19 +302,18 @@ EOF
     chown -R "$APP_USER:$APP_USER" "$APP_DIR/.venv"
     ok "Python dependencies installed."
 
-    # --- 5. Detect GCP External IP for CORS & instructions ---
-    local EXTERNAL_IP=""
-    EXTERNAL_IP="$(curl -fsS --max-time 2 -H "Metadata-Flavor: Google" \
-        "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip" 2>/dev/null || true)"
-    if [[ -z "$EXTERNAL_IP" ]]; then
-        EXTERNAL_IP="$(curl -fsS --max-time 3 https://ifconfig.me 2>/dev/null || true)"
-    fi
-
-    # --- 6. Generate .env (never overwrite existing .env) ---
+    # --- 5. Generate or update .env (preserving existing secrets & DB) ---
     local ENV_FILE="$APP_DIR/.env"
     local GENERATED_OP_PASS="false"
     if [[ -f "$ENV_FILE" ]]; then
-        warn "Existing $ENV_FILE found; preserving it untouched."
+        warn "Existing $ENV_FILE found; preserving secrets and configuration."
+        if [[ "${#DOMAINS[@]}" -gt 0 ]]; then
+            local domain_origins=()
+            for d in "${DOMAINS[@]}"; do
+                domain_origins+=("https://${d}" "http://${d}")
+            done
+            append_allowed_origins "$ENV_FILE" "${domain_origins[@]}"
+        fi
     else
         log "Creating production $ENV_FILE..."
         local SECRET_HEX
@@ -224,9 +330,9 @@ EOF
         fi
 
         local ORIGINS="http://localhost:${APP_PORT},http://127.0.0.1:${APP_PORT}"
-        if [[ -n "$DOMAIN" ]]; then
-            ORIGINS="https://${DOMAIN},http://${DOMAIN},${ORIGINS}"
-        fi
+        for d in "${DOMAINS[@]}"; do
+            ORIGINS="https://${d},http://${d},${ORIGINS}"
+        done
         if [[ -n "$EXTERNAL_IP" ]]; then
             if [[ "$ENABLE_NGINX" == "true" ]]; then
                 ORIGINS="http://${EXTERNAL_IP},${ORIGINS}"
@@ -268,7 +374,7 @@ EOF
         ok "Created $ENV_FILE (chmod 600)."
     fi
 
-    # --- 7. Configure systemd service ---
+    # --- 6. Configure systemd service ---
     log "Configuring systemd service '${APP_NAME}.service'..."
     local UVICORN_HOST="127.0.0.1"
     local PROXY_FLAGS="--proxy-headers --forwarded-allow-ips=127.0.0.1"
@@ -314,10 +420,24 @@ EOF
     systemctl restart "$APP_NAME"
     ok "systemd service started."
 
-    # --- 8. Configure Nginx reverse proxy ---
+    # --- 7. Update UFW before Nginx/Certbot if already active ---
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        log "Active UFW firewall detected; opening required ports..."
+        if [[ "$ENABLE_NGINX" == "true" ]]; then
+            ufw allow 'Nginx Full' >/dev/null
+        else
+            ufw allow "${APP_PORT}/tcp" >/dev/null
+        fi
+    fi
+
+    # --- 8. Configure Nginx reverse proxy & Let's Encrypt SSL ---
+    local SSL_ISSUED="false"
     if [[ "$ENABLE_NGINX" == "true" ]]; then
         log "Configuring Nginx reverse proxy..."
-        local SERVER_NAME="${DOMAIN:-_}"
+        local SERVER_NAME="_"
+        if [[ "${#DOMAINS[@]}" -gt 0 ]]; then
+            SERVER_NAME="${DOMAINS[*]}"
+        fi
         local NGINX_CONF="/etc/nginx/sites-available/${APP_NAME}"
 
         cat >"$NGINX_CONF" <<EOF
@@ -362,34 +482,64 @@ EOF
         systemctl restart nginx
         ok "Nginx configured and running."
 
-        if [[ "$ENABLE_SSL" == "true" ]] && [[ -n "$DOMAIN" ]]; then
-            log "Requesting Let's Encrypt SSL certificate for ${DOMAIN}..."
-            local certbot_args=(--nginx -d "$DOMAIN" --redirect --non-interactive --agree-tos)
-            if [[ -n "$SSL_EMAIL" ]]; then
-                certbot_args+=(--email "$SSL_EMAIL")
-            else
-                certbot_args+=(--register-unsafely-without-email)
+        if [[ "$ENABLE_SSL" == "true" ]] && [[ "${#DOMAINS[@]}" -gt 0 ]]; then
+            # Check DNS resolution before calling Certbot
+            local dns_ok="true"
+            if [[ -n "$EXTERNAL_IP" ]]; then
+                for d in "${DOMAINS[@]}"; do
+                    local resolved_ips
+                    resolved_ips="$(getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}' | sort -u || true)"
+                    if [[ -z "$resolved_ips" ]] || ! grep -qx "$EXTERNAL_IP" <<<"$resolved_ips"; then
+                        warn "DNS for ${d} resolves to [${resolved_ips:-nothing}], expected VM IP ${EXTERNAL_IP}."
+                        dns_ok="false"
+                    fi
+                done
             fi
-            if certbot "${certbot_args[@]}"; then
-                ok "HTTPS enabled for ${DOMAIN}."
-            else
-                warn "Certbot failed (ensure DNS A-record for ${DOMAIN} points to ${EXTERNAL_IP:-this VM} and port 80/443 are open in GCP firewall)."
-                warn "You can retry later with: sudo certbot --nginx -d ${DOMAIN}"
+
+            local run_certbot="true"
+            if [[ "$dns_ok" != "true" ]] && [[ "$NON_INTERACTIVE" != "true" ]] && [[ -e /dev/tty ]]; then
+                local proceed_ssl=""
+                prompt_if_tty proceed_ssl "DNS may not point to this VM yet. Attempt Certbot SSL issuance anyway? [y/N]: " "n"
+                if [[ ! "$proceed_ssl" =~ ^[Yy]$ ]]; then
+                    run_certbot="false"
+                    local retry_domains=""
+                    for d in "${DOMAINS[@]}"; do
+                        retry_domains+=" -d ${d}"
+                    done
+                    warn "Skipped Certbot. Once DNS propagates, issue the SSL cert with:"
+                    warn "  sudo certbot --nginx${retry_domains} --redirect"
+                fi
+            fi
+
+            if [[ "$run_certbot" == "true" ]]; then
+                log "Requesting Let's Encrypt SSL certificate for: ${DOMAINS[*]}..."
+                local certbot_args=(--nginx --redirect --non-interactive --agree-tos --keep-until-expiring)
+                for d in "${DOMAINS[@]}"; do
+                    certbot_args+=(-d "$d")
+                done
+                if [[ -n "$SSL_EMAIL" ]]; then
+                    certbot_args+=(--email "$SSL_EMAIL")
+                else
+                    certbot_args+=(--register-unsafely-without-email)
+                fi
+                if certbot "${certbot_args[@]}"; then
+                    SSL_ISSUED="true"
+                    systemctl enable certbot.timer >/dev/null 2>&1 || true
+                    systemctl start certbot.timer >/dev/null 2>&1 || true
+                    ok "HTTPS SSL certificate issued and auto-renewal enabled for ${DOMAINS[*]}."
+                else
+                    local retry_domains=""
+                    for d in "${DOMAINS[@]}"; do
+                        retry_domains+=" -d ${d}"
+                    done
+                    warn "Certbot failed. Ensure DNS A-record(s) point to ${EXTERNAL_IP:-this VM} and ports 80 & 443 are open in GCP firewall."
+                    warn "Retry anytime with: sudo certbot --nginx${retry_domains} --redirect"
+                fi
             fi
         fi
     fi
 
-    # --- 9. Update UFW only if already active ---
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        log "Active UFW firewall detected; opening required ports..."
-        if [[ "$ENABLE_NGINX" == "true" ]]; then
-            ufw allow 'Nginx Full' >/dev/null
-        else
-            ufw allow "${APP_PORT}/tcp" >/dev/null
-        fi
-    fi
-
-    # --- 10. Health check ---
+    # --- 9. Health check ---
     log "Verifying application health..."
     local healthy="false"
     for _ in $(seq 1 15); do
@@ -409,10 +559,10 @@ EOF
     # Make scripts executable
     chmod +x "$APP_DIR/scripts/"*.sh 2>/dev/null || true
 
-    # --- 11. Summary ---
+    # --- 10. Summary ---
     local PUBLIC_URL
     if [[ -n "$DOMAIN" ]]; then
-        if [[ "$ENABLE_SSL" == "true" ]]; then
+        if [[ "$SSL_ISSUED" == "true" ]]; then
             PUBLIC_URL="https://${DOMAIN}"
         else
             PUBLIC_URL="http://${DOMAIN}"
@@ -433,6 +583,10 @@ EOF
     echo "=================================================================="
     echo " Public URL     : ${PUBLIC_URL}/"
     echo " Admin Console  : ${PUBLIC_URL}/admin"
+    if [[ "${#DOMAINS[@]}" -gt 0 ]]; then
+        echo " Domain(s)      : ${DOMAINS[*]}"
+        echo " HTTPS / SSL    : $([[ "$SSL_ISSUED" == "true" ]] && echo "Enabled (Let's Encrypt auto-renew)" || echo "Pending")"
+    fi
     echo " App Directory  : ${APP_DIR}"
     echo " SQLite DB      : ${DATA_DIR}/campusarena.db"
     echo " Backups Dir    : ${BACKUP_DIR}"
@@ -447,8 +601,11 @@ EOF
         echo " (Saved in ${ENV_FILE} — store this password safely!)"
     fi
     echo "------------------------------------------------------------------"
-    echo " GCP Reminder: Ensure your VM allows HTTP (80) / HTTPS (443) traffic"
-    echo " in Google Cloud Console -> Compute Engine -> VM -> Edit -> Firewalls."
+    echo " GCP & Firebase Reminders:"
+    echo "  1. In GCP Console -> VM -> Firewalls, enable Allow HTTP & HTTPS."
+    if [[ -n "$DOMAIN" ]]; then
+        echo "  2. In Firebase Console -> Auth -> Authorized domains, add: ${DOMAIN}"
+    fi
     echo "=================================================================="
 }
 
