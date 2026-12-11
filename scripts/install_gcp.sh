@@ -5,7 +5,7 @@
 #
 # Usage:
 #   sudo bash scripts/install_gcp.sh
-#   sudo bash scripts/install_gcp.sh --domain adityalabs.online --ssl --ssl-email you@example.com
+#   sudo bash scripts/install_gcp.sh --domain sports.adityalabs.online --ssl --ssl-email you@example.com
 #   curl -fsSL https://raw.githubusercontent.com/aryan-tid/college-arena/master/scripts/install_gcp.sh | sudo bash
 # =============================================================================
 
@@ -20,15 +20,37 @@ main() {
     local DATA_DIR="${DATA_DIR:-/var/lib/campusarena}"
     local BACKUP_DIR="${BACKUP_DIR:-/var/backups/campusarena}"
     local APP_PORT="${APP_PORT:-8000}"
+    local DEFAULT_DOMAIN="sports.adityalabs.online"
     local DOMAIN="${DOMAIN:-}"
+    local DOMAIN_SET="false"
     local INCLUDE_WWW="${INCLUDE_WWW:-false}"
     local ENABLE_NGINX="${ENABLE_NGINX:-true}"
     local ENABLE_SSL="${ENABLE_SSL:-false}"
     local SSL_EMAIL="${SSL_EMAIL:-}"
     local NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
+
+    # .env configurable values
+    local CAMPUS_ARENA_ENV="${CAMPUS_ARENA_ENV:-production}"
+    local CAMPUS_ARENA_SECRET="${CAMPUS_ARENA_SECRET:-}"
+    local EXTRA_ALLOWED_ORIGINS="${EXTRA_ALLOWED_ORIGINS:-}"
+    local SEED_DEMO="${SEED_DEMO:-false}"
+    local EXPOSE_DOCS="${EXPOSE_DOCS:-false}"
     local OPERATOR_HANDLE="${OPERATOR_HANDLE:-operator}"
     local OPERATOR_PASSWORD="${OPERATOR_PASSWORD:-}"
     local ALLOW_LOCAL_AUTH="${ALLOW_LOCAL_AUTH:-true}"
+
+    local FIREBASE_API_KEY="${FIREBASE_API_KEY:-}"
+    local FIREBASE_AUTH_DOMAIN="${FIREBASE_AUTH_DOMAIN:-}"
+    local FIREBASE_PROJECT_ID="${FIREBASE_PROJECT_ID:-}"
+    local FIREBASE_STORAGE_BUCKET="${FIREBASE_STORAGE_BUCKET:-}"
+    local FIREBASE_MESSAGING_SENDER_ID="${FIREBASE_MESSAGING_SENDER_ID:-}"
+    local FIREBASE_APP_ID="${FIREBASE_APP_ID:-}"
+    local FIREBASE_MEASUREMENT_ID="${FIREBASE_MEASUREMENT_ID:-}"
+    local FIREBASE_SERVICE_ACCOUNT_PATH="${FIREBASE_SERVICE_ACCOUNT_PATH:-}"
+
+    if [[ -n "$DOMAIN" ]]; then
+        DOMAIN_SET="true"
+    fi
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -45,7 +67,9 @@ main() {
             --port)
                 APP_PORT="$2"; shift 2 ;;
             --domain)
-                DOMAIN="$2"; shift 2 ;;
+                DOMAIN="$2"; DOMAIN_SET="true"; shift 2 ;;
+            --no-domain)
+                DOMAIN=""; DOMAIN_SET="true"; shift ;;
             --www)
                 INCLUDE_WWW="true"; shift ;;
             --no-nginx)
@@ -58,6 +82,12 @@ main() {
                 OPERATOR_HANDLE="$2"; shift 2 ;;
             --operator-password)
                 OPERATOR_PASSWORD="$2"; shift 2 ;;
+            --allow-local-auth)
+                ALLOW_LOCAL_AUTH="$2"; shift 2 ;;
+            --seed-demo)
+                SEED_DEMO="$2"; shift 2 ;;
+            --expose-docs)
+                EXPOSE_DOCS="$2"; shift 2 ;;
             --non-interactive)
                 NON_INTERACTIVE="true"; shift ;;
             -h|--help)
@@ -65,21 +95,25 @@ main() {
 CampusArena GCP VM Installer
 
 Options:
-  --repo URL                Git repository URL (default: $REPO_URL)
-  --branch NAME             Git branch to deploy (default: $BRANCH)
-  --app-dir PATH            Application directory (default: $APP_DIR)
-  --data-dir PATH           Persistent SQLite data directory (default: $DATA_DIR)
-  --backup-dir PATH         Backup directory (default: $BACKUP_DIR)
-  --port PORT               Internal uvicorn port (default: $APP_PORT)
-  --domain DOMAIN           Public domain name for Nginx (e.g. adityalabs.online)
-  --www                     Also configure and issue SSL for www.<domain>
-  --no-nginx                Skip Nginx setup and expose uvicorn directly on --port
-  --ssl                     Enable HTTPS via Let's Encrypt Certbot (requires --domain)
-  --ssl-email EMAIL         Email for Certbot registration (implies --ssl)
-  --operator-handle NAME    Admin operator username (default: operator)
-  --operator-password PASS  Admin operator password (auto-generated if omitted)
-  --non-interactive         Do not prompt for input; use flags/defaults
-  -h, --help                Show this help message
+  --repo URL                  Git repository URL (default: $REPO_URL)
+  --branch NAME               Git branch to deploy (default: $BRANCH)
+  --app-dir PATH              Application directory (default: $APP_DIR)
+  --data-dir PATH             Persistent SQLite data directory (default: $DATA_DIR)
+  --backup-dir PATH           Backup directory (default: $BACKUP_DIR)
+  --port PORT                 Internal uvicorn port (default: $APP_PORT)
+  --domain DOMAIN             Public domain name (default: $DEFAULT_DOMAIN)
+  --no-domain                 Deploy over VM IP only (no domain)
+  --www                       Also configure and issue SSL for www.<domain>
+  --no-nginx                  Skip Nginx setup and expose uvicorn directly on --port
+  --ssl                       Enable HTTPS via Let's Encrypt Certbot (requires domain)
+  --ssl-email EMAIL           Email for Certbot registration (implies --ssl)
+  --operator-handle NAME      Admin operator username (default: operator)
+  --operator-password PASS    Admin operator password (auto-generated if omitted)
+  --allow-local-auth BOOL     true/false (default: true)
+  --seed-demo BOOL            true/false (default: false)
+  --expose-docs BOOL          true/false (default: false)
+  --non-interactive           Do not prompt for input; use flags/defaults
+  -h, --help                  Show this help message
 EOF
                 exit 0 ;;
             *)
@@ -97,11 +131,24 @@ EOF
     normalize_domain() {
         local d="$1"
         d="$(printf "%s" "$d" | tr '[:upper:]' '[:lower:]' | xargs)"
+        if [[ "$d" == "none" ]] || [[ "$d" == "-" ]]; then
+            printf ""
+            return
+        fi
         d="${d#https://}"
         d="${d#http://}"
         d="${d%%/*}"
         d="${d%%:*}"
         printf "%s" "$d"
+    }
+
+    normalize_bool() {
+        local val
+        val="$(printf "%s" "$1" | tr '[:upper:]' '[:lower:]' | xargs)"
+        case "$val" in
+            1|true|yes|y|on) printf "true" ;;
+            *) printf "false" ;;
+        esac
     }
 
     prompt_if_tty() {
@@ -144,6 +191,8 @@ EOF
         fi
 
         current_val="${current_line#CAMPUS_ARENA_ALLOWED_ORIGINS=}"
+        current_val="${current_val%\"}"
+        current_val="${current_val#\"}"
         local updated="$current_val"
         local changed="false"
         for origin in "${new_origins[@]}"; do
@@ -185,7 +234,7 @@ PY
         exit 1
     fi
 
-    # Detect GCP External IP early so we can show it in domain/DNS prompts
+    # Detect GCP External IP early so we can display it during DNS/domain setup
     local EXTERNAL_IP=""
     EXTERNAL_IP="$(curl -fsS --max-time 2 -H "Metadata-Flavor: Google" \
         "http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip" 2>/dev/null || true)"
@@ -193,54 +242,136 @@ PY
         EXTERNAL_IP="$(curl -fsS --max-time 3 https://ifconfig.me 2>/dev/null || true)"
     fi
 
-    # --- Interactive Domain, HTTPS SSL & Operator Setup ---
-    if [[ -n "$DOMAIN" ]]; then
-        DOMAIN="$(normalize_domain "$DOMAIN")"
+    if [[ "$DOMAIN_SET" != "true" ]]; then
+        DOMAIN="$DEFAULT_DOMAIN"
     fi
+    DOMAIN="$(normalize_domain "$DOMAIN")"
 
+    local ENV_FILE="$APP_DIR/.env"
+    local RECONFIGURE_ENV="true"
+    local GENERATED_OP_PASS="false"
+
+    # --- Interactive Setup Wizard (Domain, SSL, and all .env settings) ---
     if [[ "$NON_INTERACTIVE" != "true" ]] && [[ -e /dev/tty ]]; then
-        if [[ -z "$DOMAIN" ]] && [[ "$ENABLE_NGINX" == "true" ]]; then
+        echo "" >/dev/tty
+        echo "==================================================================" >/dev/tty
+        echo " CampusArena GCP VM Setup Wizard" >/dev/tty
+        echo "==================================================================" >/dev/tty
+
+        # 1. Domain & HTTPS SSL
+        if [[ "$ENABLE_NGINX" == "true" ]]; then
             echo "" >/dev/tty
-            echo "------------------------------------------------------------------" >/dev/tty
-            echo " Domain & HTTPS Setup" >/dev/tty
+            echo "[1/3] Domain & HTTPS Configuration" >/dev/tty
             if [[ -n "$EXTERNAL_IP" ]]; then
-                echo " This VM's external IP is: ${EXTERNAL_IP}" >/dev/tty
-                echo " Point your domain's DNS A record to ${EXTERNAL_IP} for HTTPS." >/dev/tty
+                echo "  VM External IP : ${EXTERNAL_IP}" >/dev/tty
+                echo "  Ensure your DNS A record points to ${EXTERNAL_IP} before SSL issuance." >/dev/tty
             fi
-            echo "------------------------------------------------------------------" >/dev/tty
-            prompt_if_tty DOMAIN "Enter your domain name (e.g. adityalabs.online, or Enter for IP-only): " ""
-            DOMAIN="$(normalize_domain "$DOMAIN")"
-        fi
+            if [[ "$DOMAIN_SET" != "true" ]]; then
+                prompt_if_tty DOMAIN "  Domain name [${DEFAULT_DOMAIN}] (type 'none' for IP-only): " "$DEFAULT_DOMAIN"
+                DOMAIN="$(normalize_domain "$DOMAIN")"
+            else
+                echo "  Using domain   : ${DOMAIN:-<IP-only>}" >/dev/tty
+            fi
 
-        if [[ -n "$DOMAIN" ]] && [[ "$ENABLE_NGINX" == "true" ]]; then
-            if [[ "$INCLUDE_WWW" != "true" ]] && [[ "$DOMAIN" != www.* ]]; then
-                local www_choice=""
-                prompt_if_tty www_choice "Also include www.${DOMAIN} (must have DNS A record)? [y/N]: " "n"
-                if [[ "$www_choice" =~ ^[Yy]$ ]]; then
-                    INCLUDE_WWW="true"
+            if [[ -n "$DOMAIN" ]]; then
+                # Ask about www. only for apex domains (single dot) unless --www was passed
+                local dot_count
+                dot_count="$(printf "%s" "$DOMAIN" | tr -cd '.' | wc -c | xargs)"
+                if [[ "$INCLUDE_WWW" != "true" ]] && [[ "$DOMAIN" != www.* ]] && [[ "$dot_count" -eq 1 ]]; then
+                    local www_choice=""
+                    prompt_if_tty www_choice "  Also include www.${DOMAIN}? [y/N]: " "n"
+                    if [[ "$www_choice" =~ ^[Yy]$ ]]; then
+                        INCLUDE_WWW="true"
+                    fi
+                fi
+
+                if [[ "$ENABLE_SSL" != "true" ]]; then
+                    local ssl_choice=""
+                    prompt_if_tty ssl_choice "  Issue a free Let's Encrypt SSL certificate for ${DOMAIN} (HTTPS)? [Y/n]: " "y"
+                    if [[ "$ssl_choice" =~ ^[Yy]$ ]]; then
+                        ENABLE_SSL="true"
+                    fi
+                fi
+
+                if [[ "$ENABLE_SSL" == "true" ]] && [[ -z "$SSL_EMAIL" ]]; then
+                    prompt_if_tty SSL_EMAIL "  Email for Let's Encrypt SSL expiry alerts (optional, Enter to skip): " ""
                 fi
             fi
+        fi
 
-            if [[ "$ENABLE_SSL" != "true" ]]; then
-                local ssl_choice=""
-                prompt_if_tty ssl_choice "Issue a free Let's Encrypt SSL certificate for ${DOMAIN} (HTTPS)? [Y/n]: " "y"
-                if [[ "$ssl_choice" =~ ^[Yy]$ ]]; then
-                    ENABLE_SSL="true"
+        # 2. Check if .env already exists
+        if [[ -f "$ENV_FILE" ]]; then
+            echo "" >/dev/tty
+            local overwrite_env=""
+            prompt_if_tty overwrite_env "Existing ${ENV_FILE} detected. Reconfigure & overwrite .env? [y/N]: " "n"
+            if [[ ! "$overwrite_env" =~ ^[Yy]$ ]]; then
+                RECONFIGURE_ENV="false"
+            fi
+        fi
+
+        # 3. Collect all .env details
+        if [[ "$RECONFIGURE_ENV" == "true" ]]; then
+            echo "" >/dev/tty
+            echo "[2/3] Server & Operator (.env) Configuration" >/dev/tty
+            prompt_if_tty CAMPUS_ARENA_ENV "  Environment mode (production/development) [${CAMPUS_ARENA_ENV}]: " "$CAMPUS_ARENA_ENV"
+            prompt_if_tty APP_PORT "  Internal FastAPI port [${APP_PORT}]: " "$APP_PORT"
+            prompt_if_tty OPERATOR_HANDLE "  Operator (/admin) username [${OPERATOR_HANDLE}]: " "$OPERATOR_HANDLE"
+            if [[ -z "$OPERATOR_PASSWORD" ]]; then
+                prompt_if_tty OPERATOR_PASSWORD "  Operator (/admin) password (leave blank to auto-generate): " "" true
+            fi
+            prompt_if_tty CAMPUS_ARENA_SECRET "  Session signing secret (leave blank to auto-generate 64-hex key): " "" true
+
+            local seed_ans=""
+            prompt_if_tty seed_ans "  Seed demo matches/markets on empty DB? [y/N]: " "n"
+            SEED_DEMO="$(normalize_bool "$seed_ans")"
+
+            local docs_ans=""
+            prompt_if_tty docs_ans "  Expose Swagger API docs at /api/docs? [y/N]: " "n"
+            EXPOSE_DOCS="$(normalize_bool "$docs_ans")"
+
+            prompt_if_tty EXTRA_ALLOWED_ORIGINS "  Extra CORS allowed origins (comma-separated, optional): " ""
+
+            echo "" >/dev/tty
+            echo "[3/3] Firebase Google Sign-In & Auth (.env)" >/dev/tty
+            local fb_choice=""
+            prompt_if_tty fb_choice "  Configure Firebase Google Sign-In credentials now? [y/N]: " "n"
+            if [[ "$fb_choice" =~ ^[Yy]$ ]]; then
+                prompt_if_tty FIREBASE_PROJECT_ID "  FIREBASE_PROJECT_ID: " "$FIREBASE_PROJECT_ID"
+                local default_auth_domain="${FIREBASE_AUTH_DOMAIN}"
+                local default_bucket="${FIREBASE_STORAGE_BUCKET}"
+                if [[ -n "$FIREBASE_PROJECT_ID" ]]; then
+                    [[ -z "$default_auth_domain" ]] && default_auth_domain="${FIREBASE_PROJECT_ID}.firebaseapp.com"
+                    [[ -z "$default_bucket" ]] && default_bucket="${FIREBASE_PROJECT_ID}.firebasestorage.app"
                 fi
-            fi
+                prompt_if_tty FIREBASE_API_KEY "  FIREBASE_API_KEY: " "$FIREBASE_API_KEY"
+                prompt_if_tty FIREBASE_AUTH_DOMAIN "  FIREBASE_AUTH_DOMAIN [${default_auth_domain}]: " "$default_auth_domain"
+                prompt_if_tty FIREBASE_STORAGE_BUCKET "  FIREBASE_STORAGE_BUCKET [${default_bucket}]: " "$default_bucket"
+                prompt_if_tty FIREBASE_MESSAGING_SENDER_ID "  FIREBASE_MESSAGING_SENDER_ID: " "$FIREBASE_MESSAGING_SENDER_ID"
+                prompt_if_tty FIREBASE_APP_ID "  FIREBASE_APP_ID: " "$FIREBASE_APP_ID"
+                prompt_if_tty FIREBASE_MEASUREMENT_ID "  FIREBASE_MEASUREMENT_ID (optional): " "$FIREBASE_MEASUREMENT_ID"
+                prompt_if_tty FIREBASE_SERVICE_ACCOUNT_PATH "  Path to Firebase service account JSON on VM (optional): " "$FIREBASE_SERVICE_ACCOUNT_PATH"
 
-            if [[ "$ENABLE_SSL" == "true" ]] && [[ -z "$SSL_EMAIL" ]]; then
-                prompt_if_tty SSL_EMAIL "Email for Let's Encrypt expiry notices (optional, Enter to skip): " ""
+                local local_auth_ans=""
+                prompt_if_tty local_auth_ans "  Allow local username/password auth alongside Google Sign-In? [Y/n]: " "y"
+                ALLOW_LOCAL_AUTH="$(normalize_bool "$local_auth_ans")"
+            else
+                local local_auth_ans=""
+                prompt_if_tty local_auth_ans "  Allow local username/password auth (ALLOW_LOCAL_AUTH)? [Y/n]: " "y"
+                ALLOW_LOCAL_AUTH="$(normalize_bool "$local_auth_ans")"
             fi
         fi
-
-        if [[ -z "$OPERATOR_PASSWORD" ]] && [[ ! -f "$APP_DIR/.env" ]]; then
-            prompt_if_tty OPERATOR_PASSWORD "Operator (/admin) password (leave blank to auto-generate a strong password): " "" true
+    else
+        # Non-interactive defaults
+        if [[ -f "$ENV_FILE" ]]; then
+            RECONFIGURE_ENV="false"
         fi
+        SEED_DEMO="$(normalize_bool "$SEED_DEMO")"
+        EXPOSE_DOCS="$(normalize_bool "$EXPOSE_DOCS")"
+        ALLOW_LOCAL_AUTH="$(normalize_bool "$ALLOW_LOCAL_AUTH")"
     fi
 
     if [[ "$ENABLE_SSL" == "true" ]] && [[ -z "$DOMAIN" ]]; then
-        err "--ssl requires a domain name (--domain yourdomain.com)."
+        err "--ssl requires a domain name (--domain sports.adityalabs.online)."
         exit 1
     fi
 
@@ -302,11 +433,9 @@ PY
     chown -R "$APP_USER:$APP_USER" "$APP_DIR/.venv"
     ok "Python dependencies installed."
 
-    # --- 5. Generate or update .env (preserving existing secrets & DB) ---
-    local ENV_FILE="$APP_DIR/.env"
-    local GENERATED_OP_PASS="false"
-    if [[ -f "$ENV_FILE" ]]; then
-        warn "Existing $ENV_FILE found; preserving secrets and configuration."
+    # --- 5. Create or update .env ---
+    if [[ "$RECONFIGURE_ENV" != "true" ]] && [[ -f "$ENV_FILE" ]]; then
+        warn "Existing $ENV_FILE preserved."
         if [[ "${#DOMAINS[@]}" -gt 0 ]]; then
             local domain_origins=()
             for d in "${DOMAINS[@]}"; do
@@ -315,13 +444,40 @@ PY
             append_allowed_origins "$ENV_FILE" "${domain_origins[@]}"
         fi
     else
-        log "Creating production $ENV_FILE..."
-        local SECRET_HEX
-        SECRET_HEX="$(openssl rand -hex 32)"
+        if [[ -f "$ENV_FILE" ]]; then
+            local env_bak
+            env_bak="${BACKUP_DIR}/.env.bak.$(date +%Y%m%d_%H%M%S)"
+            cp -p "$ENV_FILE" "$env_bak"
+            chmod 600 "$env_bak"
+            warn "Backed up previous .env to $env_bak."
+        fi
+
+        log "Writing $ENV_FILE..."
+        if [[ -z "$CAMPUS_ARENA_SECRET" ]]; then
+            CAMPUS_ARENA_SECRET="$(openssl rand -hex 32)"
+        fi
 
         if [[ -z "$OPERATOR_PASSWORD" ]]; then
             OPERATOR_PASSWORD="$(openssl rand -hex 12)"
             GENERATED_OP_PASS="true"
+        fi
+
+        # If user supplied a Firebase service account JSON outside APP_DIR/DATA_DIR,
+        # copy it into DATA_DIR so the unprivileged campusarena service user can read it.
+        if [[ -n "$FIREBASE_SERVICE_ACCOUNT_PATH" ]] && [[ -f "$FIREBASE_SERVICE_ACCOUNT_PATH" ]]; then
+            if [[ "$FIREBASE_SERVICE_ACCOUNT_PATH" != "$DATA_DIR/"* ]] && [[ "$FIREBASE_SERVICE_ACCOUNT_PATH" != "$APP_DIR/"* ]]; then
+                local dest_sa="${DATA_DIR}/firebase-service-account.json"
+                cp -p "$FIREBASE_SERVICE_ACCOUNT_PATH" "$dest_sa"
+                chown "$APP_USER:$APP_USER" "$dest_sa"
+                chmod 600 "$dest_sa"
+                FIREBASE_SERVICE_ACCOUNT_PATH="$dest_sa"
+                ok "Copied service account JSON to $dest_sa (chmod 600)."
+            else
+                chown "$APP_USER:$APP_USER" "$FIREBASE_SERVICE_ACCOUNT_PATH" || true
+                chmod 600 "$FIREBASE_SERVICE_ACCOUNT_PATH" || true
+            fi
+        elif [[ -n "$FIREBASE_SERVICE_ACCOUNT_PATH" ]]; then
+            warn "Service account file not found at '$FIREBASE_SERVICE_ACCOUNT_PATH'; saving path in .env anyway."
         fi
 
         local BIND_HOST="127.0.0.1"
@@ -335,40 +491,74 @@ PY
         done
         if [[ -n "$EXTERNAL_IP" ]]; then
             if [[ "$ENABLE_NGINX" == "true" ]]; then
-                ORIGINS="http://${EXTERNAL_IP},${ORIGINS}"
+                ORIGINS="${ORIGINS},http://${EXTERNAL_IP}"
             else
-                ORIGINS="http://${EXTERNAL_IP}:${APP_PORT},${ORIGINS}"
+                ORIGINS="${ORIGINS},http://${EXTERNAL_IP}:${APP_PORT}"
             fi
         fi
+        if [[ -n "$EXTRA_ALLOWED_ORIGINS" ]]; then
+            ORIGINS="${ORIGINS},${EXTRA_ALLOWED_ORIGINS}"
+        fi
 
-        cat >"$ENV_FILE" <<EOF
-# CampusArena Production Environment
-CAMPUS_ARENA_ENV=production
-CAMPUS_ARENA_HOST=${BIND_HOST}
-CAMPUS_ARENA_PORT=${APP_PORT}
-CAMPUS_ARENA_DB_PATH=${DATA_DIR}/campusarena.db
-CAMPUS_ARENA_SECRET=${SECRET_HEX}
-CAMPUS_ARENA_ALLOWED_ORIGINS=${ORIGINS}
-CAMPUS_ARENA_SEED_DEMO=false
-CAMPUS_ARENA_EXPOSE_DOCS=false
+        # Write .env safely via Python to prevent shell expansion of '$' or '#' in secrets
+        python3 - "$ENV_FILE" \
+            "$CAMPUS_ARENA_ENV" "$BIND_HOST" "$APP_PORT" "${DATA_DIR}/campusarena.db" \
+            "$CAMPUS_ARENA_SECRET" "$ORIGINS" "$SEED_DEMO" "$EXPOSE_DOCS" \
+            "$OPERATOR_HANDLE" "$OPERATOR_PASSWORD" \
+            "$FIREBASE_API_KEY" "$FIREBASE_AUTH_DOMAIN" "$FIREBASE_PROJECT_ID" \
+            "$FIREBASE_STORAGE_BUCKET" "$FIREBASE_MESSAGING_SENDER_ID" \
+            "$FIREBASE_APP_ID" "$FIREBASE_MEASUREMENT_ID" \
+            "$FIREBASE_SERVICE_ACCOUNT_PATH" "$ALLOW_LOCAL_AUTH" <<'PY'
+import sys
+
+(
+    env_path,
+    env_mode, host, port, db_path,
+    secret, origins, seed_demo, expose_docs,
+    op_handle, op_pass,
+    fb_api_key, fb_auth_domain, fb_project_id,
+    fb_bucket, fb_sender_id, fb_app_id, fb_meas_id,
+    fb_sa_path, allow_local_auth,
+) = sys.argv[1:]
+
+def fmt(val: str) -> str:
+    if val == "":
+        return ""
+    if any(ch in val for ch in (' ', '\t', '#', '"', "'", '\\')):
+        escaped = val.replace('\\', '\\\\').replace('"', '\\"')
+        return f'"{escaped}"'
+    return val
+
+content = f"""# CampusArena Environment Configuration
+CAMPUS_ARENA_ENV={fmt(env_mode)}
+CAMPUS_ARENA_HOST={fmt(host)}
+CAMPUS_ARENA_PORT={fmt(port)}
+CAMPUS_ARENA_DB_PATH={fmt(db_path)}
+CAMPUS_ARENA_SECRET={fmt(secret)}
+CAMPUS_ARENA_ALLOWED_ORIGINS={fmt(origins)}
+CAMPUS_ARENA_SEED_DEMO={fmt(seed_demo)}
+CAMPUS_ARENA_EXPOSE_DOCS={fmt(expose_docs)}
 
 # Operator (/admin) credentials
-CAMPUS_ARENA_OPERATOR_HANDLE=${OPERATOR_HANDLE}
-CAMPUS_ARENA_OPERATOR_PASSWORD=${OPERATOR_PASSWORD}
+CAMPUS_ARENA_OPERATOR_HANDLE={fmt(op_handle)}
+CAMPUS_ARENA_OPERATOR_PASSWORD={fmt(op_pass)}
 
-# Firebase Google Sign-In (optional; fill from Firebase Console -> Project Settings)
-FIREBASE_API_KEY=
-FIREBASE_AUTH_DOMAIN=
-FIREBASE_PROJECT_ID=
-FIREBASE_STORAGE_BUCKET=
-FIREBASE_MESSAGING_SENDER_ID=
-FIREBASE_APP_ID=
-FIREBASE_MEASUREMENT_ID=
-FIREBASE_SERVICE_ACCOUNT_PATH=
+# Firebase Google Sign-In
+FIREBASE_API_KEY={fmt(fb_api_key)}
+FIREBASE_AUTH_DOMAIN={fmt(fb_auth_domain)}
+FIREBASE_PROJECT_ID={fmt(fb_project_id)}
+FIREBASE_STORAGE_BUCKET={fmt(fb_bucket)}
+FIREBASE_MESSAGING_SENDER_ID={fmt(fb_sender_id)}
+FIREBASE_APP_ID={fmt(fb_app_id)}
+FIREBASE_MEASUREMENT_ID={fmt(fb_meas_id)}
+FIREBASE_SERVICE_ACCOUNT_PATH={fmt(fb_sa_path)}
 
-# Set to false once Firebase Google Sign-In is configured for production
-ALLOW_LOCAL_AUTH=${ALLOW_LOCAL_AUTH}
-EOF
+ALLOW_LOCAL_AUTH={fmt(allow_local_auth)}
+"""
+
+with open(env_path, "w", encoding="utf-8") as f:
+    f.write(content)
+PY
         chown "$APP_USER:$APP_USER" "$ENV_FILE"
         chmod 600 "$ENV_FILE"
         ok "Created $ENV_FILE (chmod 600)."
@@ -483,7 +673,6 @@ EOF
         ok "Nginx configured and running."
 
         if [[ "$ENABLE_SSL" == "true" ]] && [[ "${#DOMAINS[@]}" -gt 0 ]]; then
-            # Check DNS resolution before calling Certbot
             local dns_ok="true"
             if [[ -n "$EXTERNAL_IP" ]]; then
                 for d in "${DOMAINS[@]}"; do
@@ -556,7 +745,6 @@ EOF
         exit 1
     fi
 
-    # Make scripts executable
     chmod +x "$APP_DIR/scripts/"*.sh 2>/dev/null || true
 
     # --- 10. Summary ---
