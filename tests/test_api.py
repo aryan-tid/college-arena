@@ -21,7 +21,7 @@ def make_test_settings(db_path: str) -> Settings:
         secret="test-secret-key-for-campusarena",
         allowed_origins=["http://localhost:8000"],
         operator_handle="operator",
-        operator_password="TestOpPassword#99",
+        operator_password="",
         firebase_api_key="test-api-key",
         firebase_auth_domain="campusarena-test.firebaseapp.com",
         firebase_project_id="campusarena-test",
@@ -30,11 +30,20 @@ def make_test_settings(db_path: str) -> Settings:
         firebase_app_id="1:123:web:abc",
         firebase_measurement_id="",
         firebase_service_account_path="",
-        allow_local_auth=True,
+        allow_local_auth=False,
+        operator_email="bholeaditya11@gmail.com",
     )
 
 
 def fake_firebase_verifier(token: str) -> dict:
+    if token == "good-google-token-operator":
+        return {
+            "uid": "fb_uid_operator",
+            "email": "Bholeaditya11@gmail.com",
+            "name": "Aditya Bhole",
+            "picture": "https://example.com/aditya.png",
+            "email_verified": True,
+        }
     if token == "good-google-token-priya":
         return {
             "uid": "fb_uid_priya",
@@ -59,6 +68,23 @@ def fake_firebase_verifier(token: str) -> dict:
             "picture": "javascript:alert(1)",
             "email_verified": False,
         }
+    if token == "unverified-operator-token":
+        return {
+            "uid": "fb_uid_operator_unverified",
+            "email": "bholeaditya11@gmail.com",
+            "name": "Spoofed Operator",
+            "picture": "",
+            "email_verified": False,
+        }
+    if token.startswith("stu-token-"):
+        idx = token.split("stu-token-", 1)[1]
+        return {
+            "uid": f"fb_uid_stu_{idx}",
+            "email": f"student{idx}@adityalabs.online",
+            "name": f"Student {idx}",
+            "picture": "",
+            "email_verified": True,
+        }
     raise ValueError("Invalid Firebase token")
 
 
@@ -79,6 +105,11 @@ class CampusArenaFastApiTests(unittest.TestCase):
         if os.path.exists(self.tmp.name):
             os.unlink(self.tmp.name)
 
+    def _admin_login(self) -> dict:
+        res = self.client.post("/api/admin/firebase", json={"id_token": "good-google-token-operator"})
+        self.assertEqual(res.status_code, 200)
+        return res.json()
+
     def test_public_site_hides_admin_and_serves_8_sports(self) -> None:
         r_home = self.client.get("/")
         self.assertEqual(r_home.status_code, 200)
@@ -98,10 +129,47 @@ class CampusArenaFastApiTests(unittest.TestCase):
 
         cfg = self.client.get("/api/public-config").json()
         self.assertTrue(cfg["firebase_enabled"])
+        self.assertFalse(cfg["allow_local_auth"])
         self.assertEqual(len(cfg["sports"]), 8)
         self.assertEqual(set(cfg["sports"]), set(SUPPORTED_SPORTS))
         self.assertNotIn("operator_password", cfg)
+        self.assertNotIn("operator_email", cfg)
         self.assertNotIn("secret", cfg)
+
+    def test_google_only_auth_and_admin_email_restriction(self) -> None:
+        # Password-based user/admin login and registration endpoints are completely removed
+        for path, payload in (
+            ("/api/auth/login", {"handle": "23cs041", "password": "demo123"}),
+            ("/api/auth/register", {"handle": "newuser", "display_name": "New", "password": "Password123"}),
+            ("/api/admin/login", {"handle": "operator", "password": "any"}),
+        ):
+            res = self.client.post(path, json=payload)
+            self.assertIn(res.status_code, (404, 405))
+
+        # Non-authorized verified Google account cannot access admin panel
+        r_other = self.client.post("/api/admin/firebase", json={"id_token": "good-google-token-priya"})
+        self.assertEqual(r_other.status_code, 403)
+
+        # Unverified operator email is rejected
+        r_unv = self.client.post("/api/admin/firebase", json={"id_token": "unverified-operator-token"})
+        self.assertEqual(r_unv.status_code, 403)
+
+        # Authorized email (Bholeaditya11@gmail.com, case-insensitive) succeeds on /api/admin/firebase
+        op = self._admin_login()
+        self.assertEqual(op["user"]["role"], "operator")
+        self.assertEqual(op["user"]["email"], "bholeaditya11@gmail.com")
+
+        # Signing in with the same Google account on public /api/auth/firebase creates a separate student role
+        # without colliding on firebase_uid or granting operator access
+        stu = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-operator"})
+        self.assertEqual(stu.status_code, 200)
+        self.assertEqual(stu.json()["user"]["role"], "student")
+        r_adm = self.client.get("/api/admin/state", headers={"Authorization": f"Bearer {stu.json()['token']}"})
+        self.assertEqual(r_adm.status_code, 403)
+
+        # Operator token still works on /api/admin/state
+        r_adm_ok = self.client.get("/api/admin/state", headers={"Authorization": f"Bearer {op['token']}"})
+        self.assertEqual(r_adm_ok.status_code, 200)
 
     def test_firebase_google_login_and_returning_user(self) -> None:
         r1 = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"})
@@ -155,20 +223,10 @@ class CampusArenaFastApiTests(unittest.TestCase):
         r_adm = self.client.get("/api/admin/state", headers={"Authorization": f"Bearer {tok}"})
         self.assertEqual(r_adm.status_code, 403)
 
-        # Operator cannot log in on public student /api/auth/login
-        r_stu_login = self.client.post(
-            "/api/auth/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        )
-        self.assertEqual(r_stu_login.status_code, 403)
-
     def test_model_b_settlement_and_atomic_rollback(self) -> None:
         priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
         vikram = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-vikram"}).json()
-        op = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        ).json()
+        op = self._admin_login()
         op_h = {"Authorization": f"Bearer {op['token']}"}
 
         mkt = self.client.post(
@@ -233,10 +291,7 @@ class CampusArenaFastApiTests(unittest.TestCase):
     def test_mcq_market_creation_betting_settlement_and_edit_guard(self) -> None:
         priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
         vikram = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-vikram"}).json()
-        op = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        ).json()
+        op = self._admin_login()
         op_h = {"Authorization": f"Bearer {op['token']}"}
 
         # Create 3-option MCQ market
@@ -303,7 +358,7 @@ class CampusArenaFastApiTests(unittest.TestCase):
         ).json()
         self.assertEqual(priya_state["user"]["points"], 1200.0)
 
-        # Verify admin.js includes 3-dot kebab menu, popstate, sport separation, and MCQ presets
+        # Verify admin.js includes Google-only login, 3-dot kebab menu, popstate, sport separation, and MCQ presets
         r_adm_js = self.client.get("/static/admin.js")
         self.assertEqual(r_adm_js.status_code, 200)
         self.assertIn("kebab-btn", r_adm_js.text)
@@ -312,10 +367,14 @@ class CampusArenaFastApiTests(unittest.TestCase):
         self.assertIn("sport-group-head", r_adm_js.text)
         self.assertIn("applyOptionPreset", r_adm_js.text)
         self.assertIn("popstate", r_adm_js.text)
+        self.assertIn("/api/admin/firebase", r_adm_js.text)
+        self.assertNotIn("/api/admin/login", r_adm_js.text)
 
         r_app_js = self.client.get("/static/app.js")
         self.assertEqual(r_app_js.status_code, 200)
         self.assertIn("popstate", r_app_js.text)
+        self.assertNotIn("/api/auth/login", r_app_js.text)
+        self.assertNotIn("/api/auth/register", r_app_js.text)
 
     def test_security_hardening_tokens_pii_headers_and_rate_limit(self) -> None:
         # 1. Security headers present and CSP has no unsafe-inline scripts
@@ -364,10 +423,7 @@ class CampusArenaFastApiTests(unittest.TestCase):
         self.assertEqual(r_after.status_code, 401)
 
         # 7. Operator cannot place predictions on student pools
-        op = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        ).json()
+        op = self._admin_login()
         op_h = {"Authorization": f"Bearer {op['token']}"}
         r_op_bet = self.client.post(
             "/api/predictions",
@@ -376,39 +432,28 @@ class CampusArenaFastApiTests(unittest.TestCase):
         )
         self.assertEqual(r_op_bet.status_code, 403)
 
-        # 8. Rate limiter triggers 429 on repeated failed admin logins
-        for _ in range(6):
+        # 8. Rate limiter triggers 429 on repeated failed admin Google auth attempts
+        for _ in range(19):
             r_fail = self.client.post(
-                "/api/admin/login",
-                json={"handle": "operator", "password": "wrong-password"},
+                "/api/admin/firebase",
+                json={"id_token": "good-google-token-priya"},
             )
             self.assertEqual(r_fail.status_code, 403)
         r_429 = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "wrong-password"},
+            "/api/admin/firebase",
+            json={"id_token": "good-google-token-priya"},
         )
         self.assertEqual(r_429.status_code, 429)
 
     def test_exact_cent_split_negative_rollback_and_edit_guards(self) -> None:
-        op = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        ).json()
+        op = self._admin_login()
         op_h = {"Authorization": f"Bearer {op['token']}"}
 
-        # Register 4 students via local auth to test exact 3-way 10-pt split (no rounding dust)
+        # Sign in 4 students via Firebase Google Auth to test exact 3-way 10-pt split (no rounding dust)
         students = []
         for i in range(4):
-            r = self.client.post(
-                "/api/auth/register",
-                json={
-                    "handle": f"stu_cent_{i}",
-                    "display_name": f"Cent Student {i}",
-                    "password": "StrongPass#123",
-                    "house": "Nilgiri House",
-                },
-            )
-            self.assertEqual(r.status_code, 201)
+            r = self.client.post("/api/auth/firebase", json={"id_token": f"stu-token-{i}"})
+            self.assertEqual(r.status_code, 200)
             students.append(r.json())
 
         mkt = self.client.post(
@@ -508,13 +553,17 @@ class CampusArenaFastApiTests(unittest.TestCase):
         self.assertEqual(r_bad_match.status_code, 400)
 
     def test_house_cup_includes_all_students_beyond_top_30(self) -> None:
-        # Register 32 students in a distinct house so some fall outside LIMIT 30
         store = self.app.state.store
         for i in range(32):
-            store.register_student(
-                handle=f"house32_{i}",
+            res = store.upsert_firebase_google_user(
+                firebase_uid=f"fb_house32_{i}",
+                email=f"house32_{i}@adityalabs.online",
                 display_name=f"House Student {i}",
-                password="StrongPass#123",
+                email_verified=True,
+            )
+            store.update_preferences(
+                res["user"]["id"],
+                favorite_sport="Cricket",
                 house="Himalaya House",
             )
 
@@ -528,10 +577,7 @@ class CampusArenaFastApiTests(unittest.TestCase):
     def test_streak_recomputation_across_multiple_markets(self) -> None:
         priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
         vikram = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-vikram"}).json()
-        op = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        ).json()
+        op = self._admin_login()
         op_h = {"Authorization": f"Bearer {op['token']}"}
 
         m1 = self.client.post(
@@ -545,7 +591,6 @@ class CampusArenaFastApiTests(unittest.TestCase):
             headers=op_h,
         ).json()["market"]
 
-        # Priya places two bets on M1 (same winning side) and one bet on M2
         for _ in range(2):
             self.client.post(
                 "/api/predictions",
@@ -582,25 +627,19 @@ class CampusArenaFastApiTests(unittest.TestCase):
         self.assertEqual(st2["user"]["best_streak"], 1)
 
     def test_admin_test_users_and_delete_user(self) -> None:
-        op = self.client.post(
-            "/api/admin/login",
-            json={"handle": "operator", "password": "TestOpPassword#99"},
-        ).json()
+        op = self._admin_login()
         op_h = {"Authorization": f"Bearer {op['token']}"}
 
-        # Register a student in a unique house so House Cup visibility is easy to verify
-        reg = self.client.post(
-            "/api/auth/register",
-            json={
-                "handle": "qa_tester_1",
-                "display_name": "QA Tester",
-                "password": "StrongPass#123",
-                "house": "QA House",
-            },
-        )
-        self.assertEqual(reg.status_code, 201)
+        # Sign in a student via Google and set a unique house
+        reg = self.client.post("/api/auth/firebase", json={"id_token": "stu-token-qa"})
+        self.assertEqual(reg.status_code, 200)
         qa_user = reg.json()["user"]
         qa_tok = reg.json()["token"]
+        self.client.patch(
+            "/api/me/preferences",
+            json={"favorite_sport": "Chess", "house": "QA House"},
+            headers={"Authorization": f"Bearer {qa_tok}"},
+        )
 
         # Boost QA Tester to #1 so they'd definitely be in top 30 leaderboard if not hidden
         self.client.post(

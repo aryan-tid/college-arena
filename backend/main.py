@@ -61,19 +61,6 @@ class FirebaseLoginBody(BaseModel):
     id_token: str = Field(min_length=10, max_length=8192)
 
 
-class RegisterBody(BaseModel):
-    handle: str = Field(min_length=3, max_length=32)
-    display_name: str = Field(min_length=2, max_length=60)
-    password: str = Field(min_length=8, max_length=128)
-    house: str = Field(default="Campus General", max_length=60)
-    favorite_sport: str = Field(default="Cricket", max_length=32)
-
-
-class LoginBody(BaseModel):
-    handle: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=128)
-
-
 class PreferencesBody(BaseModel):
     favorite_sport: str = Field(min_length=1, max_length=32)
     house: str | None = Field(default=None, max_length=60)
@@ -278,7 +265,7 @@ def create_app(
         return {
             "firebase_enabled": cfg.firebase_enabled,
             "firebase_config": cfg.firebase_web_config,
-            "allow_local_auth": cfg.allow_local_auth,
+            "allow_local_auth": False,
             "sports": SUPPORTED_SPORTS,
         }
 
@@ -347,38 +334,6 @@ def create_app(
         except Exception as exc:
             _raise_http(exc)
 
-    @app.post("/api/auth/register", status_code=201)
-    def register_local(body: RegisterBody, request: Request) -> dict[str, Any]:
-        if not cfg.allow_local_auth:
-            raise HTTPException(status_code=403, detail="Please sign in with Google.")
-        ip = _client_ip(request)
-        rate_limiter.check_and_record(f"reg:{ip}", max_hits=10, window_seconds=300)
-        try:
-            return store.register_student(
-                handle=body.handle,
-                display_name=body.display_name,
-                password=body.password,
-                house=body.house,
-                favorite_sport=body.favorite_sport,
-            )
-        except Exception as exc:
-            _raise_http(exc)
-
-    @app.post("/api/auth/login")
-    def login_local(body: LoginBody, request: Request) -> dict[str, Any]:
-        if not cfg.allow_local_auth:
-            raise HTTPException(status_code=403, detail="Please sign in with Google.")
-        ip = _client_ip(request)
-        handle_key = body.handle.strip().lower()
-        rate_limiter.check_and_record(f"stu_ip:{ip}", max_hits=25, window_seconds=60)
-        rate_limiter.check_and_record(f"stu_acct:{ip}:{handle_key}", max_hits=8, window_seconds=300)
-        try:
-            res = store.student_login(handle=body.handle, password=body.password)
-            rate_limiter.reset(f"stu_acct:{ip}:{handle_key}")
-            return res
-        except Exception as exc:
-            _raise_http(exc)
-
     @app.post("/api/auth/logout")
     def logout_student(auth: tuple[str, str] = Depends(require_auth)) -> dict[str, Any]:
         try:
@@ -425,16 +380,19 @@ def create_app(
 
     # ---------- Hidden /admin Operator Endpoints ----------
 
-    @app.post("/api/admin/login")
-    def admin_login(body: LoginBody, request: Request) -> dict[str, Any]:
+    @app.post("/api/admin/firebase")
+    def admin_firebase_login(body: FirebaseLoginBody, request: Request) -> dict[str, Any]:
         ip = _client_ip(request)
-        handle_key = body.handle.strip().lower()
-        rate_limiter.check_and_record(f"adm_ip:{ip}", max_hits=15, window_seconds=60)
-        rate_limiter.check_and_record(f"adm_acct:{ip}:{handle_key}", max_hits=6, window_seconds=300)
+        rate_limiter.check_and_record(f"adm_fb:{ip}", max_hits=20, window_seconds=60)
         try:
-            res = store.admin_login(handle=body.handle, password=body.password)
-            rate_limiter.reset(f"adm_acct:{ip}:{handle_key}")
-            return res
+            claims = verifier(body.id_token)
+            return store.login_firebase_operator(
+                firebase_uid=claims["uid"],
+                email=claims["email"],
+                display_name=claims["name"],
+                avatar_url=claims.get("picture", ""),
+                email_verified=bool(claims.get("email_verified", False)),
+            )
         except Exception as exc:
             _raise_http(exc)
 

@@ -172,7 +172,7 @@ class CampusArenaStore:
                     CREATE TABLE IF NOT EXISTS users (
                         id TEXT PRIMARY KEY,
                         handle TEXT UNIQUE NOT NULL,
-                        firebase_uid TEXT UNIQUE,
+                        firebase_uid TEXT,
                         email TEXT,
                         avatar_url TEXT NOT NULL DEFAULT '',
                         display_name TEXT NOT NULL,
@@ -296,6 +296,69 @@ class CampusArenaStore:
         if "is_test_user" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN is_test_user INTEGER NOT NULL DEFAULT 0")
 
+        user_ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+        ).fetchone()
+        if user_ddl_row and "firebase_uid TEXT UNIQUE" in (user_ddl_row["sql"] or ""):
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    CREATE TABLE users_new (
+                        id TEXT PRIMARY KEY,
+                        handle TEXT UNIQUE NOT NULL,
+                        firebase_uid TEXT,
+                        email TEXT,
+                        avatar_url TEXT NOT NULL DEFAULT '',
+                        display_name TEXT NOT NULL,
+                        house TEXT NOT NULL DEFAULT 'Campus General',
+                        favorite_sport TEXT NOT NULL DEFAULT 'Cricket',
+                        role TEXT NOT NULL CHECK (role IN ('student', 'operator')),
+                        password_hash TEXT NOT NULL DEFAULT '',
+                        points REAL NOT NULL DEFAULT 1000.0,
+                        total_staked REAL NOT NULL DEFAULT 0.0,
+                        total_won REAL NOT NULL DEFAULT 0.0,
+                        predictions_count INTEGER NOT NULL DEFAULT 0,
+                        wins_count INTEGER NOT NULL DEFAULT 0,
+                        current_streak INTEGER NOT NULL DEFAULT 0,
+                        best_streak INTEGER NOT NULL DEFAULT 0,
+                        token_version INTEGER NOT NULL DEFAULT 1,
+                        is_test_user INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO users_new (
+                        id, handle, firebase_uid, email, avatar_url, display_name,
+                        house, favorite_sport, role, password_hash, points,
+                        total_staked, total_won, predictions_count, wins_count,
+                        current_streak, best_streak, token_version, is_test_user, created_at
+                    )
+                    SELECT
+                        id, handle, firebase_uid, email, avatar_url, display_name,
+                        house, favorite_sport, role, password_hash, points,
+                        total_staked, total_won, predictions_count, wins_count,
+                        current_streak, best_streak, token_version, is_test_user, created_at
+                    FROM users
+                    """
+                )
+                conn.execute("DROP TABLE users")
+                conn.execute("ALTER TABLE users_new RENAME TO users")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_role "
+            "ON users(firebase_uid, role) WHERE firebase_uid IS NOT NULL"
+        )
+
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(markets)").fetchall()}
         if "options_json" not in cols:
             conn.execute("ALTER TABLE markets ADD COLUMN options_json TEXT NOT NULL DEFAULT '[\"YES\", \"NO\"]'")
@@ -351,24 +414,24 @@ class CampusArenaStore:
             try:
                 now = utc_now()
                 op_row = conn.execute(
-                    "SELECT id, password_hash FROM users WHERE handle = ?", (self.settings.operator_handle,)
+                    "SELECT id, email FROM users WHERE role = 'operator' ORDER BY created_at ASC LIMIT 1"
                 ).fetchone()
                 if not op_row:
                     op_id = "usr_operator_1"
                     conn.execute(
                         """
                         INSERT INTO users (
-                            id, handle, display_name, house, favorite_sport, role,
+                            id, handle, email, display_name, house, favorite_sport, role,
                             password_hash, points, created_at
-                        ) VALUES (?, ?, ?, ?, ?, 'operator', ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'operator', '', ?, ?)
                         """,
                         (
                             op_id,
                             self.settings.operator_handle,
+                            self.settings.operator_email,
                             "Tournament Desk",
                             "Sports Council",
                             "Cricket",
-                            hash_password(self.settings.operator_password),
                             STARTING_POINTS,
                             now,
                         ),
@@ -388,11 +451,10 @@ class CampusArenaStore:
                             now,
                         ),
                     )
-                elif not verify_password(self.settings.operator_password, op_row["password_hash"]):
-                    # Sync operator password hash with .env when password changed and invalidate old tokens
+                elif (op_row["email"] or "").strip().lower() != self.settings.operator_email:
                     conn.execute(
-                        "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?",
-                        (hash_password(self.settings.operator_password), op_row["id"]),
+                        "UPDATE users SET email = ?, firebase_uid = NULL, token_version = token_version + 1 WHERE id = ?",
+                        (self.settings.operator_email, op_row["id"]),
                     )
 
                 if not self.seed_demo_enabled:
@@ -948,7 +1010,7 @@ class CampusArenaStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    "SELECT * FROM users WHERE firebase_uid = ?", (firebase_uid,)
+                    "SELECT * FROM users WHERE firebase_uid = ? AND role = 'student'", (firebase_uid,)
                 ).fetchone()
                 if not row and email and email_verified:
                     row = conn.execute(
@@ -1015,59 +1077,60 @@ class CampusArenaStore:
             "is_new_user": is_new,
         }
 
-    def register_student(
+    def login_firebase_operator(
         self,
-        handle: str,
+        firebase_uid: str,
+        email: str,
         display_name: str,
-        password: str,
-        house: str = "Campus General",
-        favorite_sport: str = "Cricket",
+        avatar_url: str = "",
+        email_verified: bool = True,
     ) -> dict[str, Any]:
-        handle = handle.strip().lower()
-        display_name = display_name.strip()[:60]
-        house = (house.strip() or "Campus General")[:60]
-        if not _HANDLE_RE.match(handle):
-            raise ValueError("User ID must be 3-32 characters (letters, digits, '.', '_', '-').")
-        if len(display_name) < 2:
-            raise ValueError("Display name must be at least 2 characters.")
-        if not password or len(password) < 8:
-            raise ValueError("Password must be at least 8 characters.")
-        if favorite_sport not in SUPPORTED_SPORTS:
-            favorite_sport = "Cricket"
+        """Sign in the authorized operator strictly via verified Google email."""
+        email = (email or "").strip().lower()
+        allowed_email = (self.settings.operator_email or "").strip().lower()
+        if not email or not email_verified:
+            raise PermissionError("A verified Google email address is required to access the admin panel.")
+        if not allowed_email or email != allowed_email:
+            raise PermissionError("This Google account is not authorized to access the admin panel.")
 
-        uid = f"usr_{secrets.token_hex(6)}"
+        avatar_url = avatar_url.strip() if avatar_url and avatar_url.strip().lower().startswith("https://") else ""
+        display_name = (display_name or "Tournament Desk").strip()[:60]
         now = utc_now()
+
         with self.db_lock:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                exists = conn.execute("SELECT id FROM users WHERE handle = ?", (handle,)).fetchone()
-                if exists:
-                    raise ValueError("That User ID is already registered.")
-                conn.execute(
-                    """
-                    INSERT INTO users (
-                        id, handle, display_name, house, favorite_sport, role,
-                        password_hash, points, created_at
-                    ) VALUES (?, ?, ?, ?, ?, 'student', ?, ?, ?)
-                    """,
-                    (uid, handle, display_name, house, favorite_sport, hash_password(password), STARTING_POINTS, now),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO ledger (id, user_id, tx_type, amount, balance_after, note, actor_id, created_at)
-                    VALUES (?, ?, 'WELCOME_BONUS', ?, ?, ?, 'system', ?)
-                    """,
-                    (
-                        f"led_{secrets.token_hex(6)}",
-                        uid,
-                        STARTING_POINTS,
-                        STARTING_POINTS,
-                        "Welcome campus allocation (1,000 free pts)",
-                        now,
-                    ),
-                )
-                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+                row = conn.execute(
+                    "SELECT * FROM users WHERE firebase_uid = ? AND role = 'operator'",
+                    (firebase_uid,),
+                ).fetchone()
+                if not row:
+                    row = conn.execute(
+                        "SELECT * FROM users WHERE role = 'operator' ORDER BY created_at ASC LIMIT 1"
+                    ).fetchone()
+                if row:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET firebase_uid = ?, email = ?, avatar_url = ?, display_name = ?
+                        WHERE id = ?
+                        """,
+                        (firebase_uid, email, avatar_url, display_name, row["id"]),
+                    )
+                    row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+                else:
+                    op_id = "usr_operator_1"
+                    conn.execute(
+                        """
+                        INSERT INTO users (
+                            id, handle, firebase_uid, email, avatar_url, display_name,
+                            house, favorite_sport, role, password_hash, points, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'Sports Council', 'Cricket', 'operator', '', ?, ?)
+                        """,
+                        (op_id, self.settings.operator_handle, firebase_uid, email, avatar_url, display_name, STARTING_POINTS, now),
+                    )
+                    row = conn.execute("SELECT * FROM users WHERE id = ?", (op_id,)).fetchone()
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1075,42 +1138,10 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
-        user = self._serialize_user(user_row)
-        self.broadcaster.publish("leaderboard_update", {"user_id": uid})
-        return {"user": user, "token": self.create_token(uid, "student", int(user_row["token_version"]))}
-
-    def student_login(self, handle: str, password: str) -> dict[str, Any]:
-        handle = handle.strip().lower()
-        with self.db_lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM users WHERE handle = ? AND role = 'student'", (handle,)
-                ).fetchone()
-            finally:
-                conn.close()
-        if not row or not row["password_hash"] or not verify_password(password, row["password_hash"]):
-            raise PermissionError("Invalid User ID or password.")
+        user = self._serialize_user(row)
         return {
-            "user": self._serialize_user(row),
-            "token": self.create_token(row["id"], row["role"], int(row["token_version"])),
-        }
-
-    def admin_login(self, handle: str, password: str) -> dict[str, Any]:
-        handle = handle.strip().lower()
-        with self.db_lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    "SELECT * FROM users WHERE handle = ? AND role = 'operator'", (handle,)
-                ).fetchone()
-            finally:
-                conn.close()
-        if not row or not verify_password(password, row["password_hash"]):
-            raise PermissionError("Invalid operator credentials.")
-        return {
-            "user": self._serialize_user(row),
-            "token": self.create_token(row["id"], row["role"], int(row["token_version"])),
+            "user": user,
+            "token": self.create_token(user["id"], user["role"], int(row["token_version"])),
         }
 
     def get_user(self, user_id: str) -> dict[str, Any] | None:

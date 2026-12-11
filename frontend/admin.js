@@ -51,6 +51,10 @@ function computeSteppedScore(raw, kind, delta) {
 
 const admin = {
   token: localStorage.getItem("ca_admin_token") || "",
+  config: { firebase_enabled: false, firebase_config: null },
+  fbAuth: null,
+  fbMod: null,
+  fbInitPromise: null,
   state: null,
   tab: "markets",
   sportFilter: "All",
@@ -66,10 +70,18 @@ const admin = {
     this.bindGlobalEvents();
     history.replaceState({ tab: this.tab, sportFilter: this.sportFilter }, "", this.buildHash());
 
+    const cfgTask = this.loadConfig().then(() => {
+      if (this.config.firebase_enabled) {
+        this.fbInitPromise = this.initFirebase();
+      }
+      if (!this.state) this.render();
+    });
+
     if (this.token) {
-      await this.refresh();
+      await Promise.all([cfgTask, this.refresh()]);
       if (this.state) this.connectSSE();
     } else {
+      await cfgTask;
       this.render();
     }
   },
@@ -110,6 +122,7 @@ const admin = {
 
       if (action === "toggle-theme") this.toggleTheme();
       else if (action === "logout") this.logout();
+      else if (action === "admin-google-signin") this.signInWithGoogle();
       else if (action === "set-tab") this.setTab(el.dataset.tab || "markets");
       else if (action === "set-sport") this.setSport(el.dataset.sport || "All");
       else if (action === "new-market") this.openNewMarketModal();
@@ -202,8 +215,7 @@ const admin = {
       if (!form) return;
       ev.preventDefault();
       const kind = form.dataset.form;
-      if (kind === "admin-login") this.login(ev);
-      else if (kind === "new-market") this.createMarket();
+      if (kind === "new-market") this.createMarket();
       else if (kind === "edit-market") this.saveMarket(form.dataset.marketId);
       else if (kind === "new-match") this.createMatch();
       else if (kind === "edit-match") this.saveMatch(form.dataset.matchId);
@@ -322,26 +334,78 @@ const admin = {
     this.render();
   },
 
-  async login(e) {
-    if (e) e.preventDefault();
+  async loadConfig() {
     try {
-      const res = await this.api("POST", "/api/admin/login", {
-        handle: document.getElementById("opHandle").value,
-        password: document.getElementById("opPassword").value,
-      });
-      this.token = res.token;
-      localStorage.setItem("ca_admin_token", this.token);
-      this.toast("Unlocked.", "success");
-      this.connectSSE();
-      await this.refresh();
+      this.config = await this.api("GET", "/api/public-config");
+    } catch (e) {
+      console.warn("Config load error", e);
+    }
+  },
+
+  async initFirebase() {
+    try {
+      const [appMod, authMod] = await Promise.all([
+        import("https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js"),
+        import("https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js"),
+      ]);
+      const fbApp = appMod.getApps().length
+        ? appMod.getApp()
+        : appMod.initializeApp(this.config.firebase_config);
+      this.fbAuth = authMod.getAuth(fbApp);
+      this.fbMod = authMod;
+
+      const redirectResult = await authMod.getRedirectResult(this.fbAuth).catch(() => null);
+      if (redirectResult && redirectResult.user) {
+        const idToken = await redirectResult.user.getIdToken();
+        await this.exchangeFirebaseToken(idToken);
+      }
+    } catch (e) {
+      console.warn("Firebase SDK init skipped:", e);
+    }
+  },
+
+  async exchangeFirebaseToken(idToken) {
+    const res = await this.api("POST", "/api/admin/firebase", { id_token: idToken });
+    this.token = res.token;
+    localStorage.setItem("ca_admin_token", this.token);
+    this.toast("Unlocked.", "success");
+    this.connectSSE();
+    await this.refresh();
+  },
+
+  async signInWithGoogle() {
+    if (!this.config.firebase_enabled) {
+      this.toast("Google Sign-In is waiting for Firebase keys in .env.", "info");
+      return;
+    }
+    if (this.fbInitPromise) await this.fbInitPromise;
+    if (!this.fbAuth || !this.fbMod) {
+      this.toast("Google Sign-In SDK could not load. Please check your connection.", "error");
+      return;
+    }
+    try {
+      const provider = new this.fbMod.GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: "select_account" });
+      const result = await this.fbMod.signInWithPopup(this.fbAuth, provider);
+      const idToken = await result.user.getIdToken();
+      await this.exchangeFirebaseToken(idToken);
     } catch (err) {
-      this.toast(err.message, "error");
+      if (err && (err.code === "auth/popup-blocked" || err.code === "auth/operation-not-supported-in-this-environment")) {
+        const provider = new this.fbMod.GoogleAuthProvider();
+        await this.fbMod.signInWithRedirect(this.fbAuth, provider);
+        return;
+      }
+      if (err && err.code === "auth/popup-closed-by-user") return;
+      this.toast(err.message || "Google sign-in failed.", "error");
     }
   },
 
   async logout() {
     if (this.token) {
       await this.api("POST", "/api/admin/logout", {}).catch(() => {});
+    }
+    if (this.fbAuth && this.fbMod) {
+      await this.fbMod.signOut(this.fbAuth).catch(() => {});
     }
     if (this.es) {
       this.es.close();
@@ -386,23 +450,23 @@ const admin = {
     this.renderTopActions();
     const main = document.getElementById("adminMain");
     if (!this.state) {
+      const fb = this.config?.firebase_enabled;
       main.innerHTML = `
         <div class="card" style="max-width:400px;margin:32px auto">
           <h1 class="display" style="margin:0 0 6px;font-size:1.4rem">Operator Sign In</h1>
           <p style="margin:0 0 16px;font-size:0.84rem;color:var(--ink-muted)">
-            Sign in to manage matches, pools, and settlements.
+            Restricted to the authorized operator Google account.
           </p>
-          <form data-form="admin-login">
-            <div class="form-field">
-              <label class="form-label" for="opHandle">User ID</label>
-              <input class="input" id="opHandle" placeholder="Enter user ID" autocomplete="username" required />
+          ${fb ? `
+            <button class="btn btn-google" type="button" style="width:100%" data-action="admin-google-signin">
+              <svg width="17" height="17" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+              Continue with Google
+            </button>
+          ` : `
+            <div style="font-size:0.8rem;color:var(--ink-muted);background:var(--bg-inset);padding:10px;border-radius:10px">
+              Google Sign-In activates as soon as Firebase keys are configured in <code>.env</code>.
             </div>
-            <div class="form-field">
-              <label class="form-label" for="opPassword">Password</label>
-              <input class="input" id="opPassword" type="password" autocomplete="current-password" required />
-            </div>
-            <button class="btn btn-primary" type="submit" style="width:100%">Unlock</button>
-          </form>
+          `}
         </div>
       `;
       return;

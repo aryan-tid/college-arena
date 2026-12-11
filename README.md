@@ -21,7 +21,7 @@ pip install -r requirements.txt
 uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
 - Public app: `http://localhost:8000/`
-- Operator console: `http://localhost:8000/admin` (credentials configured in `.env`)
+- Operator console: `http://localhost:8000/admin` (Google Sign-In restricted to `CAMPUS_ARENA_OPERATOR_EMAIL`)
 
 ## Firebase Google Sign-In Setup
 1. Go to [Firebase Console](https://console.firebase.google.com/) and create/open your project.
@@ -35,7 +35,7 @@ uvicorn backend.main:app --host 0.0.0.0 --port 8000
    - `FIREBASE_MESSAGING_SENDER_ID`
    - `FIREBASE_APP_ID`
 5. *(Optional)* In **Project Settings → Service Accounts → Generate new private key**, save the JSON as `firebase-service-account.json` in the project root and set `FIREBASE_SERVICE_ACCOUNT_PATH=./firebase-service-account.json` in `.env`. (Even without it, the backend verifies Firebase Google ID tokens using `FIREBASE_PROJECT_ID` + Google's public certs.)
-6. Set `ALLOW_LOCAL_AUTH=false` in `.env` when you want Google Sign-In exclusively in production.
+6. Set `CAMPUS_ARENA_OPERATOR_EMAIL=bholeaditya11@gmail.com` in `.env` (only this verified Google account is allowed to sign in to `/admin`).
 
 ## Run Tests
 ```bash

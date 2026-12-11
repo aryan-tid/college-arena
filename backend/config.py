@@ -35,10 +35,11 @@ class Settings:
     firebase_app_id: str
     firebase_measurement_id: str
     firebase_service_account_path: str
-    allow_local_auth: bool
+    allow_local_auth: bool = False
     seed_demo: bool = True
     expose_docs: bool = True
     environment: str = "development"
+    operator_email: str = "bholeaditya11@gmail.com"
 
     @property
     def firebase_web_config(self) -> dict[str, str] | None:
@@ -69,11 +70,6 @@ _PLACEHOLDER_SECRETS = {
     "change-this-to-a-long-random-hex-secret",
     "replace-with-openssl-rand-hex-32",
 }
-_PLACEHOLDER_OPERATOR_PASSWORDS = {
-    "",
-    "ChangeMeNow#2026",
-    "replace-with-strong-operator-password",
-}
 
 
 def load_settings() -> Settings:
@@ -92,18 +88,16 @@ def load_settings() -> Settings:
             raise RuntimeError("CAMPUS_ARENA_SECRET must be set to a strong random secret in production.")
         secret = secrets.token_hex(32)
 
-    operator_password = os.environ.get("CAMPUS_ARENA_OPERATOR_PASSWORD", "")
-    if operator_password in _PLACEHOLDER_OPERATOR_PASSWORDS:
-        if is_prod:
-            raise RuntimeError("CAMPUS_ARENA_OPERATOR_PASSWORD must be set to a strong password in production.")
-        if not operator_password:
-            operator_password = "ChangeMeNow#2026"
-
     origins_raw = os.environ.get(
         "CAMPUS_ARENA_ALLOWED_ORIGINS",
         "https://adityalabs.online,http://localhost:8000,http://127.0.0.1:8000",
     )
     allowed_origins = [o.strip() for o in origins_raw.split(",") if o.strip()]
+
+    operator_email = (
+        os.environ.get("CAMPUS_ARENA_OPERATOR_EMAIL", "bholeaditya11@gmail.com").strip().lower()
+        or "bholeaditya11@gmail.com"
+    )
 
     return Settings(
         host=os.environ.get("CAMPUS_ARENA_HOST", "0.0.0.0"),
@@ -112,7 +106,7 @@ def load_settings() -> Settings:
         secret=secret,
         allowed_origins=allowed_origins,
         operator_handle=os.environ.get("CAMPUS_ARENA_OPERATOR_HANDLE", "operator").strip(),
-        operator_password=operator_password,
+        operator_password=os.environ.get("CAMPUS_ARENA_OPERATOR_PASSWORD", ""),
         firebase_api_key=os.environ.get("FIREBASE_API_KEY", "").strip(),
         firebase_auth_domain=os.environ.get("FIREBASE_AUTH_DOMAIN", "").strip(),
         firebase_project_id=os.environ.get("FIREBASE_PROJECT_ID", "").strip(),
@@ -121,8 +115,9 @@ def load_settings() -> Settings:
         firebase_app_id=os.environ.get("FIREBASE_APP_ID", "").strip(),
         firebase_measurement_id=os.environ.get("FIREBASE_MEASUREMENT_ID", "").strip(),
         firebase_service_account_path=sa_path,
-        allow_local_auth=_as_bool(os.environ.get("ALLOW_LOCAL_AUTH"), default=True),
+        allow_local_auth=False,
         seed_demo=_as_bool(os.environ.get("CAMPUS_ARENA_SEED_DEMO"), default=not is_prod),
         expose_docs=_as_bool(os.environ.get("CAMPUS_ARENA_EXPOSE_DOCS"), default=not is_prod),
         environment=env,
+        operator_email=operator_email,
     )

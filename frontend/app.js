@@ -219,9 +219,7 @@ const app = {
       if (!form) return;
       ev.preventDefault();
       const kind = form.dataset.form;
-      if (kind === "login") this.submitLocalLogin();
-      else if (kind === "register") this.submitLocalRegister();
-      else if (kind === "slip") this.confirmSlip(form.dataset.marketId);
+      if (kind === "slip") this.confirmSlip(form.dataset.marketId);
       else if (kind === "profile") this.saveProfile();
     });
   },
@@ -1442,85 +1440,26 @@ const app = {
     `);
   },
 
-  openAuthModal(mode = "login") {
+  openAuthModal() {
     const fb = this.config.firebase_enabled;
-    const local = this.config.allow_local_auth;
     this.openModal(`
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
         <h2 class="display" style="margin:0">Sign in to CampusArena</h2>
         <button class="btn btn-sm" type="button" data-action="close-modal" aria-label="Close">✕</button>
       </div>
-      <p style="margin:0 0 14px;font-size:0.84rem;color:var(--ink-muted)">New players automatically start with 1,000 free points.</p>
+      <p style="margin:0 0 14px;font-size:0.84rem;color:var(--ink-muted)">Sign in with Google. New players automatically start with 1,000 free points.</p>
 
       ${fb ? `
-        <button class="btn btn-google" type="button" style="width:100%;margin-bottom:12px" data-action="google-signin">
+        <button class="btn btn-google" type="button" style="width:100%" data-action="google-signin">
           <svg width="17" height="17" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
           Continue with Google
         </button>
       ` : `
-        <div style="font-size:0.8rem;color:var(--ink-muted);background:var(--bg-inset);padding:10px;border-radius:10px;margin-bottom:12px">
-          Google Sign-In activates as soon as Firebase keys are added to <code>.env</code>.
+        <div style="font-size:0.8rem;color:var(--ink-muted);background:var(--bg-inset);padding:10px;border-radius:10px">
+          Google Sign-In activates as soon as Firebase keys are configured in <code>.env</code>.
         </div>
       `}
-
-      ${local ? `
-        <div style="border-top:1px solid var(--line);padding-top:12px">
-          ${mode === "register" ? `
-            <form data-form="register">
-              <div class="form-field"><label class="form-label" for="lName">Name</label><input class="input" id="lName" required minlength="2" maxlength="60" placeholder="Aarav Kulkarni" /></div>
-              <div class="grid-2">
-                <div class="form-field"><label class="form-label" for="lHandle">User ID</label><input class="input" id="lHandle" autocomplete="username" required minlength="3" maxlength="32" placeholder="e.g. 24cs018" /></div>
-                <div class="form-field"><label class="form-label" for="lHouse">House</label><input class="input" id="lHouse" maxlength="60" placeholder="Nilgiri House" /></div>
-              </div>
-              <div class="form-field"><label class="form-label" for="lPass">Password (8+ chars)</label><input class="input" type="password" id="lPass" autocomplete="new-password" required minlength="8" maxlength="128" /></div>
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <button class="btn btn-sm" type="button" data-action="open-auth" data-mode="login">Have an account?</button>
-                <button class="btn btn-primary" type="submit">Create Pass</button>
-              </div>
-            </form>
-          ` : `
-            <form data-form="login">
-              <div class="form-field"><label class="form-label" for="lHandle">User ID</label><input class="input" id="lHandle" autocomplete="username" required placeholder="Enter your user ID" /></div>
-              <div class="form-field"><label class="form-label" for="lPass">Password</label><input class="input" type="password" id="lPass" autocomplete="current-password" required placeholder="Enter password" /></div>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <button class="btn btn-sm" type="button" data-action="open-auth" data-mode="register">New player?</button>
-                <button class="btn btn-primary" type="submit">Sign In</button>
-              </div>
-            </form>
-          `}
-        </div>
-      ` : ""}
     `);
-  },
-
-  async submitLocalLogin() {
-    try {
-      const res = await this.api("POST", "/api/auth/login", {
-        handle: document.getElementById("lHandle").value,
-        password: document.getElementById("lPass").value,
-      });
-      this.setToken(res.token);
-      this.knownPredStatus = null;
-      this.closeModal();
-      this.toast("Signed in!", "success");
-      await this.refresh();
-    } catch (e) { this.toast(e.message, "error"); }
-  },
-
-  async submitLocalRegister() {
-    try {
-      const res = await this.api("POST", "/api/auth/register", {
-        display_name: document.getElementById("lName").value,
-        handle: document.getElementById("lHandle").value,
-        house: document.getElementById("lHouse").value,
-        password: document.getElementById("lPass").value,
-      });
-      this.setToken(res.token);
-      this.knownPredStatus = null;
-      this.closeModal();
-      this.toast("Welcome! 1,000 free points credited.", "success");
-      await this.refresh();
-    } catch (e) { this.toast(e.message, "error"); }
   },
 
   async signOut() {
