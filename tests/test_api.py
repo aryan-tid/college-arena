@@ -944,6 +944,62 @@ class CampusArenaFastApiTests(unittest.TestCase):
             if os.path.exists(tmp_mig.name):
                 os.unlink(tmp_mig.name)
 
+    def test_profile_slips_and_ledger_enriched_details(self) -> None:
+        priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
+        op = self._admin_login()
+        op_h = {"Authorization": f"Bearer {op['token']}"}
+
+        mkt = self.client.post(
+            "/api/admin/markets",
+            json={
+                "sport": "Cricket",
+                "match_id": "mat_cricket_1",
+                "question": "Who wins the toss?",
+                "context_note": "Official toss call",
+                "options": ["Team A", "Team B"],
+            },
+            headers=op_h,
+        ).json()["market"]
+
+        bet = self.client.post(
+            "/api/predictions",
+            json={"market_id": mkt["id"], "side": "Team A", "stake": 250},
+            headers={"Authorization": f"Bearer {priya['token']}"},
+        )
+        self.assertEqual(bet.status_code, 201)
+
+        # Settle 1-sided -> refund 1.0x
+        self.client.post(
+            f"/api/admin/markets/{mkt['id']}/settle",
+            json={"outcome": "Team A", "note": ""},
+            headers=op_h,
+        )
+
+        st = self.client.get("/api/state", headers={"Authorization": f"Bearer {priya['token']}"}).json()
+        slip = next(p for p in st["user_predictions"] if p["market_id"] == mkt["id"])
+        self.assertEqual(slip["question"], "Who wins the toss?")
+        self.assertEqual(slip["context_note"], "Official toss call")
+        self.assertEqual(slip["total_pool"], 250.0)
+        self.assertEqual([o["label"] for o in slip["options"]], ["Team A", "Team B"])
+        self.assertIsNotNone(slip["match"])
+        self.assertEqual(slip["match"]["id"], "mat_cricket_1")
+
+        refund_entry = next(
+            l for l in st["user_ledger"] if l["market_id"] == mkt["id"] and l["tx_type"] == "UNOPPOSED_REFUND"
+        )
+        self.assertEqual(refund_entry["balance_before"], 750.0)
+        self.assertEqual(refund_entry["balance_after"], 1000.0)
+        self.assertEqual(refund_entry["market"]["question"], "Who wins the toss?")
+        self.assertEqual(len(refund_entry["market"]["options"]), 2)
+        self.assertEqual(refund_entry["prediction"]["side"], "Team A")
+        self.assertEqual(refund_entry["prediction"]["stake"], 250.0)
+        self.assertEqual(refund_entry["match"]["id"], "mat_cricket_1")
+
+        app_js = self.client.get("/static/app.js").text
+        self.assertIn("toggle-slip", app_js)
+        self.assertIn("toggle-ledger", app_js)
+        self.assertIn("renderDetailOptionsHtml", app_js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

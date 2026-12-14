@@ -1403,6 +1403,8 @@ class CampusArenaStore:
                                 ),
                             ).fetchone()
                             user_rank = int(rank_row["rk"]) if rank_row else None
+                        market_by_id = {m["id"]: m for m in markets}
+                        match_by_id = {m["id"]: m for m in matches}
                         pred_rows = conn.execute(
                             """
                             SELECT p.*, m.question, m.sport, m.status AS market_status,
@@ -1419,17 +1421,33 @@ class CampusArenaStore:
                                 m_opts = json.loads(p["options_json"] or '["YES", "NO"]')
                             except json.JSONDecodeError:
                                 m_opts = ["YES", "NO"]
+                            mkt = market_by_id.get(p["market_id"])
+                            mtc = match_by_id.get(mkt["match_id"]) if mkt and mkt.get("match_id") else None
                             user_predictions.append(
                                 {
                                     "id": p["id"],
                                     "market_id": p["market_id"],
+                                    "match_id": mkt["match_id"] if mkt else None,
                                     "question": p["question"],
                                     "sport": p["sport"],
+                                    "context_note": mkt["context_note"] if mkt else "",
+                                    "settlement_note": mkt["settlement_note"] if mkt else "",
                                     "market_status": p["market_status"],
                                     "market_outcome": p["outcome"],
                                     "is_binary_yes_no": [o.upper() for o in m_opts] == ["YES", "NO"],
                                     "yes_pool": round_pts(p["yes_pool"]),
                                     "no_pool": round_pts(p["no_pool"]),
+                                    "total_pool": mkt["total_pool"] if mkt else round_pts(p["yes_pool"] + p["no_pool"]),
+                                    "options": mkt["options"] if mkt else [],
+                                    "match": {
+                                        "id": mtc["id"],
+                                        "title": mtc["title"],
+                                        "team_a": mtc["team_a"],
+                                        "team_b": mtc["team_b"],
+                                        "venue": mtc["venue"],
+                                        "status": mtc["status"],
+                                        "scheduled_at": mtc["scheduled_at"],
+                                    } if mtc else None,
                                     "side": p["side"],
                                     "stake": round_pts(p["stake"]),
                                     "status": p["status"],
@@ -1439,11 +1457,48 @@ class CampusArenaStore:
                                     "settled_at": p["settled_at"],
                                 }
                             )
+                        pred_by_id = {p["id"]: p for p in user_predictions}
                         led_rows = conn.execute(
                             "SELECT * FROM ledger WHERE user_id = ? ORDER BY created_at DESC LIMIT 60",
                             (current_user_id,),
                         ).fetchall()
-                        user_ledger = [dict(r) for r in led_rows]
+                        for r in led_rows:
+                            entry = dict(r)
+                            entry["balance_before"] = round_pts(float(r["balance_after"]) - float(r["amount"]))
+                            mkt = market_by_id.get(r["market_id"]) if r["market_id"] else None
+                            pred = pred_by_id.get(r["prediction_id"]) if r["prediction_id"] else None
+                            mtc = match_by_id.get(mkt["match_id"]) if mkt and mkt.get("match_id") else None
+                            entry["market"] = {
+                                "id": mkt["id"],
+                                "sport": mkt["sport"],
+                                "question": mkt["question"],
+                                "context_note": mkt["context_note"],
+                                "status": mkt["status"],
+                                "outcome": mkt["outcome"],
+                                "settlement_note": mkt["settlement_note"],
+                                "total_pool": mkt["total_pool"],
+                                "options": mkt["options"],
+                            } if mkt else None
+                            entry["prediction"] = {
+                                "id": pred["id"],
+                                "side": pred["side"],
+                                "stake": pred["stake"],
+                                "status": pred["status"],
+                                "payout": pred["payout"],
+                                "net_profit": pred["net_profit"],
+                                "locked_at": pred["locked_at"],
+                                "settled_at": pred["settled_at"],
+                            } if pred else None
+                            entry["match"] = {
+                                "id": mtc["id"],
+                                "title": mtc["title"],
+                                "team_a": mtc["team_a"],
+                                "team_b": mtc["team_b"],
+                                "venue": mtc["venue"],
+                                "status": mtc["status"],
+                                "scheduled_at": mtc["scheduled_at"],
+                            } if mtc else None
+                            user_ledger.append(entry)
 
                         if include_operator and urow["role"] == "operator":
                             all_users = [
@@ -2049,7 +2104,7 @@ class CampusArenaStore:
                     if is_unopposed and len(preds) > 0:
                         settlement_mode = "UNOPPOSED_REFUND"
                         default_msg = (
-                            "Unopposed pool (0 pts on losing side) — 1.0x stake refunded"
+                            "1-sided pool (0 pts on other options) — 1.0x stake refunded"
                             if total_lose_pool == 0.0
                             else "Zero points on winning side — 1.0x stake refunded"
                         )

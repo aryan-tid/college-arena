@@ -108,6 +108,8 @@ const app = {
   highlightPollId: "",
   slipFilter: "ALL",
   showSettled: false,
+  expandedSlips: new Set(),
+  expandedLedger: new Set(),
   openSlip: null,
   isSubmittingSlip: false,
   lastBalance: null,
@@ -249,6 +251,13 @@ const app = {
         this.setSlipStake(Number(el.dataset.stake), true);
       } else if (action === "share-poll") {
         this.sharePoll(el.dataset.marketId, el.dataset.sport);
+      } else if (action === "go-poll") {
+        ev.preventDefault();
+        this.goPoll(el.dataset.marketId, el.dataset.sport || "All");
+      } else if (action === "toggle-slip") {
+        this.toggleSlipDetail(el.dataset.slipId);
+      } else if (action === "toggle-ledger") {
+        this.toggleLedgerDetail(el.dataset.ledgerId);
       } else if (action === "set-slip-filter") {
         this.slipFilter = el.dataset.filter || "ALL";
         this.render();
@@ -567,6 +576,75 @@ const app = {
     this.highlightPollId = "";
     this.pushHistory();
     this.render();
+  },
+
+  goPoll(marketId, sport = "All") {
+    this.view = "arena";
+    this.sportFilter = sport || "All";
+    this.matchFilter = "";
+    this.highlightPollId = marketId || "";
+    this.toggleDrawer(false);
+    this.syncNavHighlight();
+    this.pushHistory();
+    this.render();
+    this.scrollToHighlightedPoll();
+  },
+
+  toggleSlipDetail(id) {
+    if (!id) return;
+    if (this.expandedSlips.has(id)) this.expandedSlips.delete(id);
+    else this.expandedSlips.add(id);
+    this.render();
+  },
+
+  toggleLedgerDetail(id) {
+    if (!id) return;
+    if (this.expandedLedger.has(id)) this.expandedLedger.delete(id);
+    else this.expandedLedger.add(id);
+    this.render();
+  },
+
+  formatTxType(txType) {
+    const map = {
+      WELCOME_BONUS: "Welcome Bonus",
+      PREDICTION_STAKE: "Pick Locked",
+      SETTLEMENT_PAYOUT: "Win Payout",
+      UNOPPOSED_REFUND: "1-Sided Refund",
+      VOID_REFUND: "Void Refund",
+      SETTLEMENT_ROLLBACK: "Settlement Rollback",
+    };
+    if (map[txType]) return map[txType];
+    if (String(txType || "").endsWith("_ADJUSTMENT")) return "Balance Adjustment";
+    return String(txType || "Entry").replace(/_/g, " ");
+  },
+
+  renderDetailOptionsHtml(options, totalPool, pickedSide, outcome) {
+    const opts = options && options.length ? options : [];
+    if (!opts.length) return "";
+    return `
+      <div>
+        <div class="detail-kv-label" style="margin-bottom:5px">Options &amp; Pool Split (${fmtPts(totalPool || 0)} pts total)</div>
+        <div class="detail-opt-list">
+          ${opts.map(o => {
+            const isPicked = pickedSide && o.label === pickedSide;
+            const isWinner = outcome && o.label === outcome;
+            const multStr = o.multiplier ? `${Number(o.multiplier).toFixed(2)}x` : (o.pool > 0 ? "1.00x" : "—");
+            return `
+              <div class="detail-opt-row ${isWinner ? "is-winner" : isPicked ? "is-picked" : ""}">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
+                  <strong style="font-size:0.8rem">${esc(o.label)}</strong>
+                  ${isPicked ? `<span class="badge badge-open" style="font-size:0.62rem;padding:1px 6px">Your Pick</span>` : ""}
+                  ${isWinner ? `<span class="badge badge-open" style="font-size:0.62rem;padding:1px 6px">Winner ✓</span>` : ""}
+                </div>
+                <div class="mono" style="font-size:0.74rem;color:var(--ink-muted);white-space:nowrap">
+                  ${fmtPts(o.pool || 0)} pts (${o.pct ?? 0}%) · ${o.backers || 0} · ${multStr}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    `;
   },
 
   scrollToHighlightedPoll() {
@@ -1493,41 +1571,191 @@ const app = {
       </div>
 
       ${slips.length ? `
-        <div class="grid-2" style="margin-bottom:18px">
-          ${slips.map(s => `
-            <div class="ticket-stub">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                <span class="badge">${esc(s.sport)}</span>
-                <span class="badge ${s.status === "WON" ? "badge-open" : s.status === "LOST" ? "badge-live" : "badge-locked"}">${esc(s.status)}</span>
+        <div class="grid-2" style="margin-bottom:18px;align-items:start">
+          ${slips.map(s => {
+            const isOpen = this.expandedSlips.has(s.id);
+            const netVal = s.status === "WON" ? s.net_profit : s.status === "LOST" ? -s.stake : 0;
+            const opts = (s.options && s.options.length) ? s.options : [
+              { label: "YES", pool: s.yes_pool || 0, pct: (s.yes_pool + s.no_pool) > 0 ? Math.round((s.yes_pool / (s.yes_pool + s.no_pool)) * 1000) / 10 : 50, backers: 0 },
+              { label: "NO", pool: s.no_pool || 0, pct: (s.yes_pool + s.no_pool) > 0 ? Math.round((s.no_pool / (s.yes_pool + s.no_pool)) * 1000) / 10 : 50, backers: 0 },
+            ];
+            return `
+              <div class="ticket-stub">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                  <span class="badge">${esc(s.sport)}</span>
+                  <span class="badge ${s.status === "WON" ? "badge-open" : s.status === "LOST" ? "badge-live" : "badge-locked"}">${esc(s.status)}</span>
+                </div>
+                <div style="font-weight:700;font-size:0.93rem">${esc(s.question)}</div>
+                <div class="ticket-divider"></div>
+                <div style="display:flex;justify-content:space-between;font-size:0.82rem;gap:8px">
+                  <span>${esc(s.side)} · <strong class="mono">${fmtPts(s.stake)} pts</strong></span>
+                  <strong class="mono">${s.status === "WON" ? `+${fmtPts(s.payout)} pts` : s.status === "REFUNDED" ? "1.0x Refund" : s.status}</strong>
+                </div>
+
+                <button class="ticket-toggle-btn" type="button" aria-expanded="${isOpen}" data-action="toggle-slip" data-slip-id="${esc(s.id)}">
+                  <span>${isOpen ? "Hide details" : "Show details"}</span>
+                  <span class="mono">${isOpen ? "▾" : "▸"}</span>
+                </button>
+
+                ${isOpen ? `
+                  <div class="detail-drawer-box">
+                    ${s.match ? `
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px dashed var(--line)">
+                        <span><strong>${esc(s.match.team_a)}</strong> vs <strong>${esc(s.match.team_b)}</strong> · ${esc(s.match.title)}</span>
+                        <span class="badge ${s.match.status === "LIVE" ? "badge-live" : ""}">${esc(s.match.status)}</span>
+                      </div>
+                    ` : ""}
+                    ${s.context_note ? `<div style="color:var(--ink-muted)"><strong>Rule:</strong> ${esc(s.context_note)}</div>` : ""}
+
+                    ${this.renderDetailOptionsHtml(opts, s.total_pool ?? (s.yes_pool + s.no_pool), s.side, s.market_outcome)}
+
+                    <div class="detail-kv-grid cols-3">
+                      <div>
+                        <span class="detail-kv-label">Your Pick</span>
+                        <strong>${esc(s.side)}</strong>
+                      </div>
+                      <div>
+                        <span class="detail-kv-label">Stake Locked</span>
+                        <strong class="mono">${fmtPts(s.stake)} pts</strong>
+                      </div>
+                      <div>
+                        <span class="detail-kv-label">${s.status === "LOCKED" ? "Poll Status" : "Payout / Net"}</span>
+                        <strong class="mono" style="color:${netVal > 0 ? "var(--yes)" : netVal < 0 ? "var(--no)" : "inherit"}">
+                          ${s.status === "LOCKED"
+                            ? esc(s.market_status || "OPEN")
+                            : `${fmtPts(s.payout)} pts (${netVal >= 0 ? "+" : ""}${fmtPts(netVal)})`}
+                        </strong>
+                      </div>
+                      <div>
+                        <span class="detail-kv-label">Locked At</span>
+                        <span class="mono">${esc(fmtMatchTime(s.locked_at))}</span>
+                      </div>
+                      ${s.settled_at ? `
+                        <div>
+                          <span class="detail-kv-label">Settled At</span>
+                          <span class="mono">${esc(fmtMatchTime(s.settled_at))}</span>
+                        </div>
+                      ` : ""}
+                      <div>
+                        <span class="detail-kv-label">Slip ID</span>
+                        <span class="mono" style="font-size:0.72rem">${esc(s.id)}</span>
+                      </div>
+                    </div>
+
+                    ${s.settlement_note ? `
+                      <div style="color:var(--ink-muted);background:var(--bg-elevated);padding:7px 9px;border-radius:8px;border:1px solid var(--line)">
+                        <strong>Settlement Log:</strong> ${esc(s.settlement_note)}
+                      </div>
+                    ` : ""}
+
+                    <div style="display:flex;justify-content:flex-end">
+                      <button class="btn btn-sm" type="button" data-action="go-poll" data-market-id="${esc(s.market_id)}" data-sport="${esc(s.sport)}">Open Poll in Arena →</button>
+                    </div>
+                  </div>
+                ` : ""}
               </div>
-              <div style="font-weight:700;font-size:0.93rem">${esc(s.question)}</div>
-              <div class="ticket-divider"></div>
-              <div style="display:flex;justify-content:space-between;font-size:0.82rem">
-                <span>${esc(s.side)} · <strong class="mono">${fmtPts(s.stake)} pts</strong></span>
-                <strong class="mono">${s.status === "WON" ? `+${fmtPts(s.payout)} pts` : s.status === "REFUNDED" ? "1.0x Refund" : s.status}</strong>
-              </div>
-            </div>
-          `).join("")}
+            `;
+          }).join("")}
         </div>
       ` : `<div class="empty-state" style="margin-bottom:18px">No slips here yet.</div>`}
 
       <div class="card">
-        <h3 style="margin:0 0 8px;font-size:0.98rem">Points History</h3>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead><tr><th>Type</th><th>Note</th><th>Delta</th><th>Balance</th></tr></thead>
-            <tbody>
-              ${this.state.user_ledger.map(l => `
-                <tr>
-                  <td><span class="badge">${esc(l.tx_type)}</span></td>
-                  <td>${esc(l.note)}</td>
-                  <td class="mono" style="font-weight:700;color:${l.amount >= 0 ? "var(--yes)" : "var(--no)"}">${l.amount >= 0 ? "+" : ""}${fmtPts(l.amount)}</td>
-                  <td class="mono">${fmtPts(l.balance_after)}</td>
-                </tr>
-              `).join("")}
-            </tbody>
-          </table>
+        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <h3 style="margin:0;font-size:0.98rem">Points History</h3>
+          <span style="font-size:0.74rem;color:var(--ink-soft)">Tap any entry for full details</span>
         </div>
+        ${this.state.user_ledger.length ? `
+          <div class="ledger-list">
+            <div class="ledger-row-head">
+              <span>Type</span>
+              <span>Note</span>
+              <span style="text-align:right">Delta</span>
+              <span style="text-align:right">Balance</span>
+              <span></span>
+            </div>
+            ${this.state.user_ledger.map(l => {
+              const isOpen = this.expandedLedger.has(l.id);
+              const balBefore = l.balance_before !== undefined ? l.balance_before : roundPts(Number(l.balance_after) - Number(l.amount));
+              const summaryText = l.market ? `${l.market.question} — ${l.note}` : l.note;
+              return `
+                <div class="ledger-row">
+                  <button class="ledger-row-btn" type="button" aria-expanded="${isOpen}" data-action="toggle-ledger" data-ledger-id="${esc(l.id)}">
+                    <div><span class="badge">${esc(this.formatTxType(l.tx_type))}</span></div>
+                    <div class="ledger-col-note" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                      ${esc(summaryText)}
+                    </div>
+                    <div class="mono" style="font-weight:700;text-align:right;color:${l.amount >= 0 ? "var(--yes)" : "var(--no)"}">
+                      ${l.amount >= 0 ? "+" : ""}${fmtPts(l.amount)}
+                    </div>
+                    <div class="mono ledger-col-bal" style="text-align:right">${fmtPts(l.balance_after)}</div>
+                    <div class="mono" style="text-align:right;color:var(--ink-soft)">${isOpen ? "▾" : "▸"}</div>
+                  </button>
+
+                  ${isOpen ? `
+                    <div class="ledger-details">
+                      <div class="detail-drawer-box" style="margin-top:2px">
+                        ${l.market ? `
+                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                              <span class="badge">${esc(l.market.sport)}</span>
+                              <span class="badge ${l.market.status === "OPEN" ? "badge-open" : l.market.status === "LOCKED" ? "badge-locked" : "badge-settled"}">
+                                ${esc(l.market.status)}${l.market.outcome ? ` · ${esc(l.market.outcome)}` : ""}
+                              </span>
+                            </div>
+                            <button class="btn btn-sm" type="button" data-action="go-poll" data-market-id="${esc(l.market.id)}" data-sport="${esc(l.market.sport)}">View Poll →</button>
+                          </div>
+                          <div>
+                            <div class="detail-kv-label">Question</div>
+                            <strong style="font-size:0.88rem">${esc(l.market.question)}</strong>
+                          </div>
+                          ${l.match ? `
+                            <div style="color:var(--ink-muted)">
+                              <strong>Match:</strong> ${esc(l.match.team_a)} vs ${esc(l.match.team_b)} (${esc(l.match.title)}${l.match.venue ? ` · ${esc(l.match.venue)}` : ""})
+                            </div>
+                          ` : ""}
+                          ${l.market.context_note ? `<div style="color:var(--ink-muted)"><strong>Rule:</strong> ${esc(l.market.context_note)}</div>` : ""}
+                          ${this.renderDetailOptionsHtml(l.market.options, l.market.total_pool, l.prediction?.side, l.market.outcome)}
+                          ${l.prediction ? `
+                            <div class="detail-kv-grid cols-3">
+                              <div><span class="detail-kv-label">Your Pick</span><strong>${esc(l.prediction.side)}</strong></div>
+                              <div><span class="detail-kv-label">Stake</span><strong class="mono">${fmtPts(l.prediction.stake)} pts</strong></div>
+                              <div><span class="detail-kv-label">Slip Status</span><strong class="mono">${esc(l.prediction.status)}</strong></div>
+                            </div>
+                          ` : ""}
+                          ${l.market.settlement_note ? `
+                            <div style="color:var(--ink-muted);background:var(--bg-elevated);padding:7px 9px;border-radius:8px;border:1px solid var(--line)">
+                              <strong>Settlement Note:</strong> ${esc(l.market.settlement_note)}
+                            </div>
+                          ` : ""}
+                        ` : ""}
+
+                        <div class="detail-kv-grid cols-3">
+                          <div>
+                            <span class="detail-kv-label">Balance Change</span>
+                            <span class="mono">${fmtPts(balBefore)} → <strong>${fmtPts(l.balance_after)} pts</strong></span>
+                          </div>
+                          <div>
+                            <span class="detail-kv-label">Time</span>
+                            <span class="mono">${esc(fmtMatchTime(l.created_at))}</span>
+                          </div>
+                          <div>
+                            <span class="detail-kv-label">Log ID</span>
+                            <span class="mono" style="font-size:0.72rem">${esc(l.id)}</span>
+                          </div>
+                        </div>
+
+                        <div style="color:var(--ink-muted)">
+                          <span class="detail-kv-label">Log Note</span>
+                          <span>${esc(l.note)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  ` : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        ` : `<div style="font-size:0.84rem;color:var(--ink-soft)">No points history yet.</div>`}
       </div>
     `;
   },
