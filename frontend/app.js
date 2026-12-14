@@ -92,6 +92,14 @@ function greeting() {
   return "Tonight";
 }
 
+function coinSvg(size = 16) {
+  return `<svg class="coin-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <circle cx="12" cy="12" r="9.5" fill="var(--gold-soft)" stroke="var(--gold)" stroke-width="2"/>
+    <circle cx="12" cy="12" r="6.2" stroke="var(--gold)" stroke-width="1.3" stroke-dasharray="2 2"/>
+    <path d="M12 7.8v8.4M9.8 10.1c0-.9.9-1.5 2.2-1.5s2.2.6 2.2 1.5-1 1.4-2.2 1.8-2.2.8-2.2 1.8.9 1.5 2.2 1.5 2.2-.6 2.2-1.5" stroke="var(--gold)" stroke-width="1.6" stroke-linecap="round"/>
+  </svg>`;
+}
+
 const app = {
   token: localStorage.getItem("ca_student_token") || "",
   config: { firebase_enabled: false, firebase_config: null, allow_local_auth: true },
@@ -108,6 +116,7 @@ const app = {
   highlightPollId: "",
   slipFilter: "ALL",
   showSettled: false,
+  menuOpen: false,
   expandedSlips: new Set(),
   expandedLedger: new Set(),
   openSlip: null,
@@ -192,9 +201,8 @@ const app = {
         this.closeModal();
         return;
       }
-      if (target.classList && target.classList.contains("drawer-backdrop")) {
+      if (this.menuOpen && !target.closest("#menuAnchor")) {
         this.toggleDrawer(false);
-        return;
       }
 
       const el = target.closest("[data-action]");
@@ -207,6 +215,8 @@ const app = {
         const sport = el.dataset.sport !== undefined ? el.dataset.sport : null;
         const matchId = el.dataset.matchId !== undefined ? el.dataset.matchId : "";
         this.go(view, sport, true, matchId);
+      } else if (action === "toggle-menu") {
+        this.toggleDrawer(!this.menuOpen);
       } else if (action === "open-drawer") {
         this.toggleDrawer(true);
       } else if (action === "close-drawer") {
@@ -249,8 +259,6 @@ const app = {
         this.switchPopupOption(el.dataset.side);
       } else if (action === "set-stake-chip") {
         this.setSlipStake(Number(el.dataset.stake), true);
-      } else if (action === "share-poll") {
-        this.sharePoll(el.dataset.marketId, el.dataset.sport);
       } else if (action === "go-poll") {
         ev.preventDefault();
         this.goPoll(el.dataset.marketId, el.dataset.sport || "All");
@@ -308,7 +316,7 @@ const app = {
     const raw = (window.location.hash || "#home").slice(1);
     const [pathPart, queryPart] = raw.split("?");
     const [v, s] = pathPart.split("/");
-    if (["home", "arena", "matches", "standings", "profile"].includes(v)) {
+    if (["home", "arena", "matches", "standings", "profile", "ledger"].includes(v)) {
       this.view = v;
     } else if (v === "scores") {
       this.view = "matches";
@@ -656,23 +664,12 @@ const app = {
     }
   },
 
-  async sharePoll(marketId, sport) {
-    const url = `${window.location.origin}${window.location.pathname}#arena/${encodeURIComponent(sport || "All")}?poll=${encodeURIComponent(marketId)}`;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(url);
-        this.toast("Poll link copied!", "success");
-      } else {
-        this.toast(url, "info");
-      }
-    } catch {
-      this.toast("Could not copy link automatically.", "info");
-    }
-  },
-
   toggleDrawer(open) {
+    this.menuOpen = Boolean(open);
     const root = document.getElementById("drawerRoot");
-    if (!open) {
+    const btn = document.getElementById("hamburgerBtn");
+    if (btn) btn.setAttribute("aria-expanded", this.menuOpen ? "true" : "false");
+    if (!this.menuOpen) {
       root.innerHTML = "";
       return;
     }
@@ -680,57 +677,44 @@ const app = {
     const avatar = u ? safeAvatarUrl(u.avatar_url) : "";
     const isNight = (document.documentElement.getAttribute("data-theme") || "paper") === "night";
     root.innerHTML = `
-      <div class="drawer-backdrop">
-        <aside class="drawer-panel" role="dialog" aria-modal="true" aria-label="Navigation menu">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong class="display" style="font-size:1.15rem">Menu</strong>
-            <button class="hamburger-btn" type="button" data-action="close-drawer" aria-label="Close menu">✕</button>
-          </div>
-
-          ${u ? `
-            <div class="card" style="background:var(--bg-inset);padding:14px">
-              <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
-                ${avatar
-                  ? `<img src="${esc(avatar)}" alt="" style="width:38px;height:38px;border-radius:99px;object-fit:cover" />`
-                  : `<div style="width:38px;height:38px;border-radius:99px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:700">${esc(u.display_name[0] || "C")}</div>`}
-                <div>
-                  <div style="font-weight:700">${esc(u.display_name)}</div>
-                  <div style="font-size:0.75rem;color:var(--ink-muted)">${esc(u.house)}</div>
-                </div>
-              </div>
-              <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.84rem">
-                <span style="color:var(--ink-muted)">Free Points</span>
-                <strong class="mono" style="color:${u.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(u.points)} pts</strong>
+      <div class="menu-dropdown" role="menu" aria-label="Menu">
+        ${u ? `
+          <button class="menu-user-card" type="button" data-action="go" data-view="profile" role="menuitem">
+            ${avatar
+              ? `<img src="${esc(avatar)}" alt="" style="width:32px;height:32px;border-radius:99px;object-fit:cover;flex-shrink:0" />`
+              : `<div style="width:32px;height:32px;border-radius:99px;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;font-weight:700;font-size:0.85rem;flex-shrink:0">${esc(u.display_name[0] || "G")}</div>`}
+            <div style="min-width:0;flex:1">
+              <div style="font-weight:700;font-size:0.84rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(u.display_name)}</div>
+              <div style="font-size:0.72rem;color:var(--ink-muted);display:flex;align-items:center;gap:4px">
+                ${coinSvg(12)}
+                <span class="mono">${fmtPts(u.points)} pts</span>
               </div>
             </div>
-          ` : `
-            <div class="card" style="background:var(--bg-inset);padding:14px">
-              <div style="font-weight:700;margin-bottom:4px">Join GMC Hingoli Sports</div>
-              <div style="font-size:0.8rem;color:var(--ink-muted);margin-bottom:10px">Start with 1,000 free points.</div>
-              <button class="btn btn-primary" type="button" style="width:100%" data-action="open-auth">Sign In</button>
-            </div>
-          `}
+          </button>
+        ` : `
+          <button class="btn btn-primary btn-sm" type="button" style="width:100%;margin-bottom:4px" data-action="open-auth" role="menuitem">Sign In · 1,000 pts</button>
+        `}
 
-          <div style="display:flex;flex-direction:column;gap:8px">
-            <button class="drawer-item" type="button" data-action="go" data-view="home"><span>Home Hub</span><span>→</span></button>
-            <button class="drawer-item" type="button" data-action="go" data-view="arena"><span>Prediction Arena</span><span>→</span></button>
-            <button class="drawer-item" type="button" data-action="go" data-view="matches"><span>Match Schedule</span><span>→</span></button>
-            <button class="drawer-item" type="button" data-action="go" data-view="standings"><span>Standings</span><span>→</span></button>
-            <button class="drawer-item" type="button" data-action="go" data-view="profile"><span>My Profile &amp; Slips</span><span>→</span></button>
-          </div>
+        <button class="menu-item ${this.view === "home" ? "active" : ""}" type="button" data-action="go" data-view="home" role="menuitem"><span>Home</span><span>→</span></button>
+        <button class="menu-item ${this.view === "arena" ? "active" : ""}" type="button" data-action="go" data-view="arena" role="menuitem"><span>Arena</span><span>→</span></button>
+        <button class="menu-item ${this.view === "matches" ? "active" : ""}" type="button" data-action="go" data-view="matches" role="menuitem"><span>Matches</span><span>→</span></button>
+        <button class="menu-item ${this.view === "standings" ? "active" : ""}" type="button" data-action="go" data-view="standings" role="menuitem"><span>Standings</span><span>→</span></button>
+        ${u ? `
+          <button class="menu-item ${this.view === "ledger" ? "active" : ""}" type="button" data-action="go" data-view="ledger" role="menuitem"><span>Points Ledger</span><span>→</span></button>
+          <button class="menu-item ${this.view === "profile" ? "active" : ""}" type="button" data-action="go" data-view="profile" role="menuitem"><span>My Slips</span><span>→</span></button>
+        ` : ""}
 
-          <div style="border-top:1px solid var(--line);padding-top:12px;display:flex;flex-direction:column;gap:8px">
-            <button class="drawer-item" type="button" data-action="toggle-theme">
-              <span>Theme: ${isNight ? "Floodlight Night" : "Matchday Paper"}</span>
-              <span>${isNight ? "☀️" : "🌙"}</span>
-            </button>
-            <button class="drawer-item" type="button" data-action="open-rules">
-              <span>How Points Work</span>
-              <span>?</span>
-            </button>
-            ${u ? `<button class="drawer-item" type="button" style="color:var(--no)" data-action="signout"><span>Sign Out</span><span>↪</span></button>` : ""}
-          </div>
-        </aside>
+        <div class="menu-sep"></div>
+
+        <button class="menu-item" type="button" data-action="toggle-theme" role="menuitem">
+          <span>${isNight ? "Light Mode" : "Dark Mode"}</span>
+          <span>${isNight ? "☀️" : "🌙"}</span>
+        </button>
+        <button class="menu-item" type="button" data-action="open-rules" role="menuitem">
+          <span>How It Works</span>
+          <span>?</span>
+        </button>
+        ${u ? `<button class="menu-item danger" type="button" data-action="signout" role="menuitem"><span>Sign Out</span><span>↪</span></button>` : ""}
       </div>
     `;
   },
@@ -755,6 +739,7 @@ const app = {
     else if (this.view === "arena") this.renderArena(main);
     else if (this.view === "matches") this.renderMatches(main);
     else if (this.view === "standings") this.renderStandings(main);
+    else if (this.view === "ledger") this.renderLedger(main);
     else if (this.view === "profile") this.renderProfile(main);
   },
 
@@ -763,7 +748,8 @@ const app = {
     const u = this.state.user;
     if (u) {
       slot.innerHTML = `
-        <button class="balance-chip" type="button" data-action="go" data-view="profile" title="View your slips & profile">
+        <button class="balance-chip" type="button" data-action="go" data-view="ledger" title="Open Points Ledger">
+          ${coinSvg(16)}
           <span class="balance-val" style="${u.points < 0 ? "color:var(--no)" : ""}">${fmtPts(u.points)}</span>
           <span style="font-size:0.72rem;color:var(--ink-soft)">pts</span>
         </button>
@@ -910,7 +896,6 @@ const app = {
   },
 
   getFilteredArenaMarkets() {
-    const myMarketIds = new Set(this.state.user_predictions.map(p => p.market_id));
     const q = this.arenaSearch.trim().toLowerCase();
     const filtered = this.state.markets.filter(m => {
       if (this.sportFilter !== "All" && m.sport !== this.sportFilter) return false;
@@ -921,8 +906,8 @@ const app = {
         if (!hay.includes(q)) return false;
       }
       if (this.arenaChip === "OPEN" && m.status !== "OPEN") return false;
-      if (this.arenaChip === "MY_PICKS" && !myMarketIds.has(m.id)) return false;
-      if (this.arenaChip === "ONE_SIDED" && (!m.is_unopposed || m.status !== "OPEN")) return false;
+      if (this.arenaChip === "CLOSED" && m.status !== "LOCKED" && m.status !== "SETTLED") return false;
+      if (this.arenaChip === "CANCELLED" && m.status !== "VOIDED") return false;
       return true;
     });
     return {
@@ -934,14 +919,21 @@ const app = {
   renderArenaListHtml() {
     const matchMap = Object.fromEntries(this.state.matches.map(m => [m.id, m]));
     const { active, settled } = this.getFilteredArenaMarkets();
+    if (this.arenaChip === "CLOSED" || this.arenaChip === "CANCELLED") {
+      const combined = [...active, ...settled];
+      const emptyLabel = this.arenaChip === "CANCELLED" ? "cancelled" : "closed";
+      return combined.length
+        ? `<div class="grid-2">${combined.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}</div>`
+        : `<div class="empty-state">No ${emptyLabel} polls in ${esc(this.sportFilter)}.</div>`;
+    }
     const showSettledList = this.showSettled || Boolean(this.highlightPollId && settled.some(m => m.id === this.highlightPollId));
     return `
       ${active.length
         ? `<div class="grid-2">${active.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}</div>`
-        : `<div class="empty-state">No matching active polls in ${esc(this.sportFilter)}.</div>`}
+        : `<div class="empty-state">No matching open polls in ${esc(this.sportFilter)}.</div>`}
       ${settled.length ? `
         <button class="settled-toggle" type="button" aria-expanded="${showSettledList}" data-action="toggle-settled">
-          <span>Settled <span class="mono" style="color:var(--ink-soft);font-weight:600">(${settled.length})</span></span>
+          <span>Closed &amp; Settled <span class="mono" style="color:var(--ink-soft);font-weight:600">(${settled.length})</span></span>
           <span class="mono">${showSettledList ? "▾" : "▸"}</span>
         </button>
         ${showSettledList ? `
@@ -965,8 +957,8 @@ const app = {
     const chips = [
       { id: "ALL", label: "All" },
       { id: "OPEN", label: "Open" },
-      ...(this.state.user ? [{ id: "MY_PICKS", label: "My Picks" }] : []),
-      { id: "ONE_SIDED", label: "1-Sided" },
+      { id: "CLOSED", label: "Closed" },
+      { id: "CANCELLED", label: "Cancelled" },
     ];
 
     main.innerHTML = `
@@ -1030,14 +1022,9 @@ const app = {
             <span class="badge">${esc(m.sport)}</span>
             ${m.is_unopposed && m.status === "OPEN" ? `<span class="badge badge-locked" title="Only one side has picks so far — refunds 1.0x unless someone picks the other side">1-Sided</span>` : ""}
           </div>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span class="badge ${m.status === "OPEN" ? "badge-open" : m.status === "LOCKED" ? "badge-locked" : "badge-settled"}">
-              ${esc(m.status)}${m.outcome ? ` · ${esc(m.outcome)}` : ""}
-            </span>
-            <button class="btn btn-icon-sm" type="button" data-action="share-poll" data-market-id="${esc(m.id)}" data-sport="${esc(m.sport)}" title="Copy poll link" aria-label="Copy poll link">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
-            </button>
-          </div>
+          <span class="badge ${m.status === "OPEN" ? "badge-open" : m.status === "LOCKED" ? "badge-locked" : "badge-settled"}">
+            ${esc(m.status === "VOIDED" ? "CANCELLED" : m.status)}${m.outcome ? ` · ${esc(m.outcome)}` : ""}
+          </span>
         </div>
 
         ${match ? `
@@ -1059,7 +1046,7 @@ const app = {
             </div>
           ` : `
             <div style="font-size:0.78rem;color:var(--ink-soft);text-align:center;padding:8px;background:var(--bg-inset);border-radius:9px;margin-bottom:10px">
-              ${m.status === "LOCKED" ? "🔒 Locked" : m.status === "VOIDED" ? "Voided · 1.0x" : `Settled: ${esc(m.outcome)}`}
+              ${m.status === "LOCKED" ? "🔒 Closed · Awaiting Result" : m.status === "VOIDED" ? "Cancelled · 1.0x Refund" : `Settled: ${esc(m.outcome)}`}
             </div>
           `}
           <div class="pool-bar-track" style="height:5px;margin-bottom:5px">
@@ -1092,7 +1079,7 @@ const app = {
               `;
             }).join("")}
             <div style="display:flex;justify-content:space-between;font-size:0.72rem;color:var(--ink-soft)">
-              <span>${m.status === "OPEN" ? "Tap option to back" : m.status === "LOCKED" ? "🔒 Locked" : m.status === "VOIDED" ? "Voided · 1.0x" : `Settled: ${esc(m.outcome)}`}</span>
+              <span>${m.status === "OPEN" ? "Tap option to back" : m.status === "LOCKED" ? "🔒 Closed · Awaiting Result" : m.status === "VOIDED" ? "Cancelled · 1.0x Refund" : `Settled: ${esc(m.outcome)}`}</span>
               <span class="mono">${fmtPts(m.total_pool)} pts pool</span>
             </div>
           </div>
@@ -1520,6 +1507,84 @@ const app = {
     `;
   },
 
+  buildAddPointsWaUrl(u) {
+    const name = (u && u.display_name) ? u.display_name : "Student";
+    const email = (u && u.email) ? u.email : (u && u.handle ? `@${u.handle}` : "N/A");
+    const msg = `Hi! I would like to add points to my GMC Hingoli Sports profile.\n\nName: ${name}\nEmail: ${email}\nCurrent Balance: ${fmtPts(u?.points || 0)} pts`;
+    return `https://wa.me/919307865271?text=${encodeURIComponent(msg)}`;
+  },
+
+  renderAddPointsBtn(u, size = "") {
+    return `
+      <a class="btn btn-yes ${size}" href="${esc(this.buildAddPointsWaUrl(u))}" target="_blank" rel="noopener noreferrer">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+        </svg>
+        <span>+ Add Points</span>
+      </a>
+    `;
+  },
+
+  renderLedger(main) {
+    const u = this.state.user;
+    if (!u) {
+      main.innerHTML = `
+        <div class="empty-state">
+          <h2 class="display" style="margin-top:0">Points Ledger</h2>
+          <p>Sign in to view your points balance, transaction history, and add-points options.</p>
+          <button class="btn btn-primary" type="button" data-action="open-auth">Sign In</button>
+        </div>
+      `;
+      return;
+    }
+
+    const activeSlips = this.state.user_predictions.filter(p => p.status === "LOCKED");
+    const lockedTotal = roundPts(activeSlips.reduce((acc, p) => acc + Number(p.stake || 0), 0));
+
+    main.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;gap:8px;flex-wrap:wrap">
+        <h1 class="display" style="margin:0;font-size:1.4rem">Points Ledger</h1>
+        <button class="btn btn-sm" type="button" data-action="go" data-view="profile">My Slips &amp; Profile →</button>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:14px">
+          <div>
+            <div style="font-size:0.74rem;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--ink-soft);margin-bottom:4px">Current Points</div>
+            <div style="display:flex;align-items:center;gap:8px">
+              ${coinSvg(24)}
+              <span class="mono" style="font-size:1.7rem;font-weight:800;color:${u.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(u.points)}</span>
+              <span style="font-size:0.9rem;color:var(--ink-soft);font-weight:600">pts</span>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+            ${this.renderAddPointsBtn(u)}
+            <span style="font-size:0.71rem;color:var(--ink-soft)">Opens WhatsApp request</span>
+          </div>
+        </div>
+
+        ${u.points < 0 ? `<div class="alert-box danger">Your balance is temporarily negative after a settlement rollback. Future wins or balance adjustments will restore it.</div>` : ""}
+
+        <div class="detail-kv-grid cols-3" style="padding-top:12px;border-top:1px dashed var(--line)">
+          <div>
+            <span class="detail-kv-label">In Active Slips</span>
+            <strong class="mono">${fmtPts(lockedTotal)} pts</strong> <span style="font-size:0.74rem;color:var(--ink-soft)">(${activeSlips.length})</span>
+          </div>
+          <div>
+            <span class="detail-kv-label">Total Staked</span>
+            <strong class="mono">${fmtPts(u.total_staked)} pts</strong>
+          </div>
+          <div>
+            <span class="detail-kv-label">Total Won</span>
+            <strong class="mono" style="color:var(--yes)">${fmtPts(u.total_won)} pts</strong>
+          </div>
+        </div>
+      </div>
+
+      ${this.renderPointsHistoryCard()}
+    `;
+  },
+
   renderProfile(main) {
     const u = this.state.user;
     if (!u) {
@@ -1547,7 +1612,13 @@ const app = {
             <h1 class="display" style="margin:0;font-size:1.38rem">${esc(u.display_name)}</h1>
             <div style="font-size:0.82rem;color:var(--ink-muted)">@${esc(u.handle)} · ${esc(u.house)} · ${u.wins_count}/${settledCnt} settled wins</div>
           </div>
-          <div class="mono" style="font-size:1.3rem;font-weight:700;color:${u.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(u.points)} pts</div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <div style="display:inline-flex;align-items:center;gap:6px">
+              ${coinSvg(20)}
+              <span class="mono" style="font-size:1.3rem;font-weight:700;color:${u.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(u.points)} pts</span>
+            </div>
+            ${this.renderAddPointsBtn(u, "btn-sm")}
+          </div>
         </div>
         ${u.points < 0 ? `<div class="alert-box danger">Your balance is temporarily negative after a settlement rollback. Future wins or manual adjustments will restore it.</div>` : ""}
         <form data-form="profile" class="grid-3" style="align-items:end">
@@ -1659,6 +1730,12 @@ const app = {
         </div>
       ` : `<div class="empty-state" style="margin-bottom:18px">No slips here yet.</div>`}
 
+      ${this.renderPointsHistoryCard()}
+    `;
+  },
+
+  renderPointsHistoryCard() {
+    return `
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;gap:8px;flex-wrap:wrap">
           <h3 style="margin:0;font-size:0.98rem">Points History</h3>

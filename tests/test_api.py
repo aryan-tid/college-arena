@@ -821,12 +821,19 @@ class CampusArenaFastApiTests(unittest.TestCase):
                 self.assertNotIn(removed_key, m)
             self.assertIn(m["status"], ("UPCOMING", "LIVE", "PAST"))
 
-        # 2. Frontend has no live score UI and uses improved wording + payout hero
+        # 2. Frontend has no live score UI, no copy link buttons, popup menu, arena chips, coin icon + WhatsApp add points
         app_js = self.client.get("/static/app.js").text
         admin_js = self.client.get("/static/admin.js").text
         self.assertNotIn("renderScores", app_js)
         self.assertNotIn("Backed by Me", app_js)
-        self.assertIn("My Picks", app_js)
+        self.assertNotIn("sharePoll", app_js)
+        self.assertNotIn("share-poll", app_js)
+        self.assertIn("menu-dropdown", app_js)
+        self.assertIn('label: "Closed"', app_js)
+        self.assertIn('label: "Cancelled"', app_js)
+        self.assertIn("coinSvg", app_js)
+        self.assertIn("renderLedger", app_js)
+        self.assertIn("wa.me/919307865271", app_js)
         self.assertIn("1-Sided", app_js)
         self.assertIn("payout-hero", app_js)
         self.assertIn("Live Sports", app_js)
