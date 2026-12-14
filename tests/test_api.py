@@ -723,6 +723,84 @@ class CampusArenaFastApiTests(unittest.TestCase):
         self.assertEqual(mkt_after["yes_pool"], 0.0)
         self.assertEqual(mkt_after["total_pool"], 0.0)
 
+    def test_persistent_secret_across_workers_and_bearer_case_and_frontend_guards(self) -> None:
+        # 1. Two independent app instances sharing SQLite without explicit secret share session_secret
+        tmp_shared = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp_shared.close()
+        try:
+            shared_settings = Settings(
+                host="127.0.0.1",
+                port=8000,
+                db_path=tmp_shared.name,
+                secret="",
+                allowed_origins=["http://localhost:8000"],
+                operator_handle="operator",
+                operator_password="",
+                firebase_api_key="test-api-key",
+                firebase_auth_domain="campusarena-test.firebaseapp.com",
+                firebase_project_id="campusarena-test",
+                firebase_storage_bucket="",
+                firebase_messaging_sender_id="",
+                firebase_app_id="1:123:web:abc",
+                firebase_measurement_id="",
+                firebase_service_account_path="",
+                allow_local_auth=False,
+                operator_email="bholeaditya11@gmail.com",
+            )
+            app_worker_1 = create_app(
+                settings=shared_settings,
+                db_path=tmp_shared.name,
+                seed_demo=True,
+                token_verifier=fake_firebase_verifier,
+            )
+            app_worker_2 = create_app(
+                settings=shared_settings,
+                db_path=tmp_shared.name,
+                seed_demo=False,
+                token_verifier=fake_firebase_verifier,
+            )
+            c1 = TestClient(app_worker_1)
+            c2 = TestClient(app_worker_2)
+
+            login = c1.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"})
+            self.assertEqual(login.status_code, 200)
+            tok = login.json()["token"]
+
+            # Voting on worker 2 with lowercase 'bearer' scheme must succeed (201)
+            vote = c2.post(
+                "/api/predictions",
+                json={"market_id": "mkt_cric_chase", "side": "YES", "stake": 50},
+                headers={"Authorization": f"bearer {tok}"},
+            )
+            self.assertEqual(vote.status_code, 201)
+            self.assertEqual(vote.json()["user"]["points"], 950.0)
+        finally:
+            if os.path.exists(tmp_shared.name):
+                os.unlink(tmp_shared.name)
+
+        # 2. Static assets include Cache-Control: no-cache and race-safe frontend guards
+        r_js = self.client.get("/static/app.js")
+        self.assertEqual(r_js.status_code, 200)
+        self.assertEqual(r_js.headers.get("cache-control"), "no-cache")
+        self.assertIn("_refreshSeq", r_js.text)
+        self.assertIn("sentToken !== this.token", r_js.text)
+        self.assertIn("err.status = res.status", r_js.text)
+        self.assertIn("Session expired. Please sign in with Google again.", r_js.text)
+
+    def test_firebase_verifier_maps_invalid_and_transport_errors(self) -> None:
+        from unittest.mock import patch
+        from google.auth import exceptions as google_exceptions
+        from backend.firebase_auth import FirebaseTokenVerifier
+
+        verifier = FirebaseTokenVerifier(self.settings)
+        with patch("backend.firebase_auth.google_id_token.verify_firebase_token", side_effect=google_exceptions.InvalidValue("bad token")):
+            with self.assertRaises(ValueError):
+                verifier.verify("fake.jwt.token")
+
+        with patch("backend.firebase_auth.google_id_token.verify_firebase_token", side_effect=google_exceptions.TransportError("network down")):
+            with self.assertRaises(RuntimeError):
+                verifier.verify("fake.jwt.token")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -23,7 +24,7 @@ logger = logging.getLogger("campusarena")
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 MAX_SSE_TOTAL = 500
-MAX_SSE_PER_IP = 10
+MAX_SSE_PER_IP = 100
 
 
 class SlidingWindowRateLimiter:
@@ -37,6 +38,10 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._hits) > 2000:
+                stale = [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]
+                for k in stale:
+                    del self._hits[k]
             dq = self._hits.get(key)
             if dq is None:
                 dq = deque()
@@ -205,6 +210,8 @@ def create_app(
             "no-referrer" if path.startswith(("/admin", "/api/admin")) else "strict-origin-when-cross-origin",
         )
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
         if not path.startswith("/api/docs"):
             response.headers.setdefault(
                 "Content-Security-Policy",
@@ -213,8 +220,8 @@ def create_app(
                 "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
                 "font-src 'self' https://fonts.gstatic.com; "
                 "img-src 'self' https: data:; "
-                "connect-src 'self' https://*.googleapis.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com; "
-                "frame-src https://*.firebaseapp.com https://accounts.google.com; "
+                "connect-src 'self' https://*.googleapis.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://*.firebaseapp.com https://*.web.app; "
+                "frame-src https://*.firebaseapp.com https://*.web.app https://accounts.google.com; "
                 "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
             )
         return response
@@ -226,11 +233,17 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> tuple[str, str] | None:
         raw = ""
-        if authorization and authorization.startswith("Bearer "):
-            raw = authorization[7:].strip()
+        if authorization:
+            scheme, _, token_part = authorization.partition(" ")
+            if scheme.lower() == "bearer":
+                raw = token_part.strip()
         if not raw:
             return None
-        return store.verify_token(raw)
+        try:
+            return store.verify_token(raw)
+        except sqlite3.Error as exc:
+            logger.exception("Database error during token verification")
+            raise HTTPException(status_code=503, detail="Database temporarily unavailable.") from exc
 
     def require_auth(auth: tuple[str, str] | None = Depends(get_optional_auth)) -> tuple[str, str]:
         if not auth:

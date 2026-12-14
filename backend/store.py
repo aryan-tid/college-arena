@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import math
 import re
 import secrets
@@ -15,7 +16,9 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from backend.config import Settings
+from backend.config import PLACEHOLDER_SECRETS, Settings
+
+logger = logging.getLogger("campusarena")
 
 STARTING_POINTS = 1000.0
 MIN_STAKE = 10.0
@@ -104,12 +107,40 @@ class CampusArenaStore:
         self.db_lock = threading.RLock()
         self.broadcaster = EventBroadcaster()
         self._init_schema()
+        self._signing_secret = self._resolve_signing_secret()
         self._seed_initial_data()
+
+    def _resolve_signing_secret(self) -> str:
+        configured = (self.settings.secret or "").strip()
+        if configured and configured not in PLACEHOLDER_SECRETS:
+            return configured
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT value FROM app_meta WHERE key = 'session_secret'"
+                ).fetchone()
+                if row and row["value"]:
+                    secret = row["value"]
+                else:
+                    secret = secrets.token_hex(32)
+                    conn.execute(
+                        "INSERT INTO app_meta (key, value) VALUES ('session_secret', ?)",
+                        (secret,),
+                    )
+                conn.execute("COMMIT")
+                return secret
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def create_token(self, user_id: str, role: str, token_version: int = 1) -> str:
         exp = int(time.time()) + 60 * 60 * 24 * 7
         payload = f"{user_id}|{role}|{token_version}|{exp}"
-        sig = hmac.new(self.settings.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        sig = hmac.new(self._signing_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{payload}|{sig}"
 
     def verify_token(self, token: str) -> tuple[str, str] | None:
@@ -121,24 +152,25 @@ class CampusArenaStore:
             if int(exp_s) < int(time.time()):
                 return None
             payload = f"{user_id}|{role}|{ver_s}|{exp_s}"
-            expected = hmac.new(self.settings.secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+            expected = hmac.new(self._signing_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(sig, expected):
                 return None
             ver = int(ver_s)
-            with self.db_lock:
-                conn = self._connect()
-                try:
-                    row = conn.execute(
-                        "SELECT role, token_version FROM users WHERE id = ?",
-                        (user_id,),
-                    ).fetchone()
-                finally:
-                    conn.close()
-            if not row or row["role"] != role or int(row["token_version"]) != ver:
-                return None
-            return user_id, role
-        except Exception:
+        except (ValueError, TypeError):
             return None
+
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT role, token_version FROM users WHERE id = ?",
+                    (user_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        if not row or row["role"] != role or int(row["token_version"]) != ver:
+            return None
+        return user_id, role
 
     def revoke_user_tokens(self, user_id: str) -> None:
         with self.db_lock:
@@ -159,7 +191,7 @@ class CampusArenaStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
@@ -167,6 +199,7 @@ class CampusArenaStore:
         with self.db_lock:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS users (
@@ -1017,10 +1050,12 @@ class CampusArenaStore:
                         "SELECT * FROM users WHERE email = ? AND role = 'student'", (email,)
                     ).fetchone()
                     if row:
+                        next_avatar = avatar_url or row["avatar_url"]
                         conn.execute(
                             "UPDATE users SET firebase_uid = ?, avatar_url = ? WHERE id = ?",
-                            (firebase_uid, avatar_url, row["id"]),
+                            (firebase_uid, next_avatar, row["id"]),
                         )
+                        row = conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
 
                 if not row:
                     is_new = True
@@ -1906,8 +1941,9 @@ class CampusArenaStore:
                         (batch_id, settlement_note, now, now, market_id),
                     )
                 else:
-                    total_win_pool = round_pts(sum(p["stake"] for p in preds if p["side"] == outcome_val))
-                    total_lose_pool = round_pts(sum(p["stake"] for p in preds if p["side"] != outcome_val))
+                    outcome_lower = outcome_val.lower()
+                    total_win_pool = round_pts(sum(p["stake"] for p in preds if p["side"].lower() == outcome_lower))
+                    total_lose_pool = round_pts(sum(p["stake"] for p in preds if p["side"].lower() != outcome_lower))
                     is_unopposed = (total_lose_pool == 0.0) or (total_win_pool == 0.0)
 
                     if is_unopposed and len(preds) > 0:
@@ -1958,7 +1994,7 @@ class CampusArenaStore:
                         win_shares: list[tuple[int, int, str, int, int]] = []
                         profit_sum_c = 0
                         for idx, p in enumerate(preds):
-                            if p["side"] == outcome_val:
+                            if p["side"].lower() == outcome_lower:
                                 stake_c = int(round(round_pts(p["stake"]) * 100))
                                 numer = stake_c * lose_cents
                                 base_profit_c = numer // win_cents
@@ -1979,7 +2015,7 @@ class CampusArenaStore:
                             u = conn.execute("SELECT * FROM users WHERE id = ?", (p["user_id"],)).fetchone()
                             prev_streak = u["current_streak"]
                             prev_best = u["best_streak"]
-                            if p["side"] == outcome_val:
+                            if p["side"].lower() == outcome_lower:
                                 payout = payout_by_pred[p["id"]]
                                 net_profit = round_pts(payout - stake)
                                 new_bal = round_pts(u["points"] + payout)

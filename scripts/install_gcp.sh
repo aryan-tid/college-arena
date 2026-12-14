@@ -36,8 +36,9 @@ main() {
     local SEED_DEMO="${SEED_DEMO:-false}"
     local EXPOSE_DOCS="${EXPOSE_DOCS:-false}"
     local OPERATOR_HANDLE="${OPERATOR_HANDLE:-operator}"
+    local OPERATOR_EMAIL="${OPERATOR_EMAIL:-bholeaditya11@gmail.com}"
     local OPERATOR_PASSWORD="${OPERATOR_PASSWORD:-}"
-    local ALLOW_LOCAL_AUTH="${ALLOW_LOCAL_AUTH:-true}"
+    local ALLOW_LOCAL_AUTH="${ALLOW_LOCAL_AUTH:-false}"
 
     local FIREBASE_API_KEY="${FIREBASE_API_KEY:-}"
     local FIREBASE_AUTH_DOMAIN="${FIREBASE_AUTH_DOMAIN:-}"
@@ -80,6 +81,8 @@ main() {
                 SSL_EMAIL="$2"; ENABLE_SSL="true"; shift 2 ;;
             --operator-handle)
                 OPERATOR_HANDLE="$2"; shift 2 ;;
+            --operator-email)
+                OPERATOR_EMAIL="$2"; shift 2 ;;
             --operator-password)
                 OPERATOR_PASSWORD="$2"; shift 2 ;;
             --allow-local-auth)
@@ -107,9 +110,8 @@ Options:
   --no-nginx                  Skip Nginx setup and expose uvicorn directly on --port
   --ssl                       Enable HTTPS via Let's Encrypt Certbot (requires domain)
   --ssl-email EMAIL           Email for Certbot registration (implies --ssl)
-  --operator-handle NAME      Admin operator username (default: operator)
-  --operator-password PASS    Admin operator password (auto-generated if omitted)
-  --allow-local-auth BOOL     true/false (default: true)
+  --operator-handle NAME      Admin operator handle (default: operator)
+  --operator-email EMAIL      Authorized Google email for /admin (default: bholeaditya11@gmail.com)
   --seed-demo BOOL            true/false (default: false)
   --expose-docs BOOL          true/false (default: false)
   --non-interactive           Do not prompt for input; use flags/defaults
@@ -249,7 +251,6 @@ PY
 
     local ENV_FILE="$APP_DIR/.env"
     local RECONFIGURE_ENV="true"
-    local GENERATED_OP_PASS="false"
 
     # --- Interactive Setup Wizard (Domain, SSL, and all .env settings) ---
     if [[ "$NON_INTERACTIVE" != "true" ]] && [[ -e /dev/tty ]]; then
@@ -315,10 +316,8 @@ PY
             echo "[2/3] Server & Operator (.env) Configuration" >/dev/tty
             prompt_if_tty CAMPUS_ARENA_ENV "  Environment mode (production/development) [${CAMPUS_ARENA_ENV}]: " "$CAMPUS_ARENA_ENV"
             prompt_if_tty APP_PORT "  Internal FastAPI port [${APP_PORT}]: " "$APP_PORT"
-            prompt_if_tty OPERATOR_HANDLE "  Operator (/admin) username [${OPERATOR_HANDLE}]: " "$OPERATOR_HANDLE"
-            if [[ -z "$OPERATOR_PASSWORD" ]]; then
-                prompt_if_tty OPERATOR_PASSWORD "  Operator (/admin) password (leave blank to auto-generate): " "" true
-            fi
+            prompt_if_tty OPERATOR_HANDLE "  Operator (/admin) handle [${OPERATOR_HANDLE}]: " "$OPERATOR_HANDLE"
+            prompt_if_tty OPERATOR_EMAIL "  Authorized /admin Google email [${OPERATOR_EMAIL}]: " "$OPERATOR_EMAIL"
             prompt_if_tty CAMPUS_ARENA_SECRET "  Session signing secret (leave blank to auto-generate 64-hex key): " "" true
 
             local seed_ans=""
@@ -350,14 +349,6 @@ PY
                 prompt_if_tty FIREBASE_APP_ID "  FIREBASE_APP_ID: " "$FIREBASE_APP_ID"
                 prompt_if_tty FIREBASE_MEASUREMENT_ID "  FIREBASE_MEASUREMENT_ID (optional): " "$FIREBASE_MEASUREMENT_ID"
                 prompt_if_tty FIREBASE_SERVICE_ACCOUNT_PATH "  Path to Firebase service account JSON on VM (optional): " "$FIREBASE_SERVICE_ACCOUNT_PATH"
-
-                local local_auth_ans=""
-                prompt_if_tty local_auth_ans "  Allow local username/password auth alongside Google Sign-In? [Y/n]: " "y"
-                ALLOW_LOCAL_AUTH="$(normalize_bool "$local_auth_ans")"
-            else
-                local local_auth_ans=""
-                prompt_if_tty local_auth_ans "  Allow local username/password auth (ALLOW_LOCAL_AUTH)? [Y/n]: " "y"
-                ALLOW_LOCAL_AUTH="$(normalize_bool "$local_auth_ans")"
             fi
         fi
     else
@@ -457,11 +448,6 @@ PY
             CAMPUS_ARENA_SECRET="$(openssl rand -hex 32)"
         fi
 
-        if [[ -z "$OPERATOR_PASSWORD" ]]; then
-            OPERATOR_PASSWORD="$(openssl rand -hex 12)"
-            GENERATED_OP_PASS="true"
-        fi
-
         # If user supplied a Firebase service account JSON outside APP_DIR/DATA_DIR,
         # copy it into DATA_DIR so the unprivileged campusarena service user can read it.
         if [[ -n "$FIREBASE_SERVICE_ACCOUNT_PATH" ]] && [[ -f "$FIREBASE_SERVICE_ACCOUNT_PATH" ]]; then
@@ -504,21 +490,21 @@ PY
         python3 - "$ENV_FILE" \
             "$CAMPUS_ARENA_ENV" "$BIND_HOST" "$APP_PORT" "${DATA_DIR}/campusarena.db" \
             "$CAMPUS_ARENA_SECRET" "$ORIGINS" "$SEED_DEMO" "$EXPOSE_DOCS" \
-            "$OPERATOR_HANDLE" "$OPERATOR_PASSWORD" \
+            "$OPERATOR_HANDLE" "$OPERATOR_EMAIL" \
             "$FIREBASE_API_KEY" "$FIREBASE_AUTH_DOMAIN" "$FIREBASE_PROJECT_ID" \
             "$FIREBASE_STORAGE_BUCKET" "$FIREBASE_MESSAGING_SENDER_ID" \
             "$FIREBASE_APP_ID" "$FIREBASE_MEASUREMENT_ID" \
-            "$FIREBASE_SERVICE_ACCOUNT_PATH" "$ALLOW_LOCAL_AUTH" <<'PY'
+            "$FIREBASE_SERVICE_ACCOUNT_PATH" <<'PY'
 import sys
 
 (
     env_path,
     env_mode, host, port, db_path,
     secret, origins, seed_demo, expose_docs,
-    op_handle, op_pass,
+    op_handle, op_email,
     fb_api_key, fb_auth_domain, fb_project_id,
     fb_bucket, fb_sender_id, fb_app_id, fb_meas_id,
-    fb_sa_path, allow_local_auth,
+    fb_sa_path,
 ) = sys.argv[1:]
 
 def fmt(val: str) -> str:
@@ -539,9 +525,9 @@ CAMPUS_ARENA_ALLOWED_ORIGINS={fmt(origins)}
 CAMPUS_ARENA_SEED_DEMO={fmt(seed_demo)}
 CAMPUS_ARENA_EXPOSE_DOCS={fmt(expose_docs)}
 
-# Operator (/admin) credentials
+# Operator (/admin) Google Sign-In
 CAMPUS_ARENA_OPERATOR_HANDLE={fmt(op_handle)}
-CAMPUS_ARENA_OPERATOR_PASSWORD={fmt(op_pass)}
+CAMPUS_ARENA_OPERATOR_EMAIL={fmt(op_email)}
 
 # Firebase Google Sign-In
 FIREBASE_API_KEY={fmt(fb_api_key)}
@@ -552,8 +538,6 @@ FIREBASE_MESSAGING_SENDER_ID={fmt(fb_sender_id)}
 FIREBASE_APP_ID={fmt(fb_app_id)}
 FIREBASE_MEASUREMENT_ID={fmt(fb_meas_id)}
 FIREBASE_SERVICE_ACCOUNT_PATH={fmt(fb_sa_path)}
-
-ALLOW_LOCAL_AUTH={fmt(allow_local_auth)}
 """
 
 with open(env_path, "w", encoding="utf-8") as f:
@@ -642,8 +626,10 @@ server {
     location /api/events {
         proxy_pass http://127.0.0.1:${APP_PORT};
         proxy_http_version 1.1;
+        proxy_pass_request_headers on;
         proxy_set_header Connection "";
         proxy_set_header Host \$host;
+        proxy_set_header Authorization \$http_authorization;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
@@ -656,7 +642,9 @@ server {
     location / {
         proxy_pass http://127.0.0.1:${APP_PORT};
         proxy_http_version 1.1;
+        proxy_pass_request_headers on;
         proxy_set_header Host \$host;
+        proxy_set_header Authorization \$http_authorization;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
@@ -782,12 +770,7 @@ EOF
     echo " Service        : systemctl status ${APP_NAME}"
     echo " Logs           : journalctl -u ${APP_NAME} -f"
     echo " Update Command : sudo bash ${APP_DIR}/scripts/update_gcp.sh"
-    if [[ "$GENERATED_OP_PASS" == "true" ]]; then
-        echo "------------------------------------------------------------------"
-        echo " Operator Handle   : ${OPERATOR_HANDLE}"
-        echo " Operator Password : ${OPERATOR_PASSWORD}"
-        echo " (Saved in ${ENV_FILE} — store this password safely!)"
-    fi
+    echo " Operator Email : ${OPERATOR_EMAIL}"
     echo "------------------------------------------------------------------"
     echo " GCP & Firebase Reminders:"
     echo "  1. In GCP Console -> VM -> Firewalls, enable Allow HTTP & HTTPS."

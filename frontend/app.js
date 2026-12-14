@@ -77,6 +77,9 @@ const app = {
   knownPredStatus: null,
   es: null,
   sseConnectedOnce: false,
+  _refreshSeq: 0,
+  _appliedRefreshSeq: 0,
+  _googleSignInPending: false,
 
   async init() {
     this.applyTheme(localStorage.getItem("ca_theme") || "paper");
@@ -91,12 +94,14 @@ const app = {
     this.connectSSE();
 
     const cfgTask = this.loadConfig().then(() => {
-      if (this.config.firebase_enabled) {
-        this.fbInitPromise = this.initFirebase();
-      }
       if (this.state.matches.length || this.state.markets.length) {
         this.render();
       }
+      if (this.config.firebase_enabled) {
+        this.fbInitPromise = this.initFirebase();
+        return this.fbInitPromise;
+      }
+      return null;
     });
 
     await Promise.all([cfgTask, this.refresh()]);
@@ -279,7 +284,17 @@ const app = {
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || data.error || `Request failed (${res.status})`);
+    if (!res.ok) {
+      let msg = data.error || `Request failed (${res.status})`;
+      if (typeof data.detail === "string" && data.detail) {
+        msg = data.detail;
+      } else if (Array.isArray(data.detail) && data.detail.length) {
+        msg = data.detail.map(d => (d && d.msg ? d.msg : String(d))).join("; ");
+      }
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
     return data;
   },
 
@@ -308,14 +323,21 @@ const app = {
         : appMod.initializeApp(this.config.firebase_config);
       this.fbAuth = authMod.getAuth(fbApp);
       this.fbMod = authMod;
+    } catch (e) {
+      console.warn("Firebase SDK init skipped:", e);
+      return;
+    }
 
-      const redirectResult = await authMod.getRedirectResult(this.fbAuth).catch(() => null);
+    try {
+      const redirectResult = await this.fbMod.getRedirectResult(this.fbAuth);
       if (redirectResult && redirectResult.user) {
         const idToken = await redirectResult.user.getIdToken();
         await this.exchangeFirebaseToken(idToken);
       }
     } catch (e) {
-      console.warn("Firebase SDK init skipped:", e);
+      if (e && e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") {
+        this.toast(e.message || "Google sign-in failed.", "error");
+      }
     }
   },
 
@@ -323,6 +345,10 @@ const app = {
     const res = await this.api("POST", "/api/auth/firebase", { id_token: idToken });
     this.setToken(res.token);
     this.knownPredStatus = null;
+    if (res.user) {
+      this.state.user = res.user;
+      this.lastBalance = res.user.points;
+    }
     this.closeModal();
     this.toggleDrawer(false);
     if (res.is_new_user) {
@@ -334,6 +360,7 @@ const app = {
   },
 
   async signInWithGoogle() {
+    if (this._googleSignInPending) return;
     if (!this.config.firebase_enabled) {
       this.toast("Google Sign-In is waiting for Firebase keys in .env.", "info");
       return;
@@ -343,6 +370,7 @@ const app = {
       this.toast("Google Sign-In SDK could not load. Please check your connection.", "error");
       return;
     }
+    this._googleSignInPending = true;
     try {
       const provider = new this.fbMod.GoogleAuthProvider();
       provider.setCustomParameters({ prompt: "select_account" });
@@ -352,11 +380,14 @@ const app = {
     } catch (err) {
       if (err && (err.code === "auth/popup-blocked" || err.code === "auth/operation-not-supported-in-this-environment")) {
         const provider = new this.fbMod.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
         await this.fbMod.signInWithRedirect(this.fbAuth, provider);
         return;
       }
-      if (err && err.code === "auth/popup-closed-by-user") return;
+      if (err && (err.code === "auth/popup-closed-by-user" || err.code === "auth/cancelled-popup-request")) return;
       this.toast(err.message || "Google sign-in failed.", "error");
+    } finally {
+      this._googleSignInPending = false;
     }
   },
 
@@ -409,9 +440,15 @@ const app = {
   },
 
   async refresh() {
+    const seq = ++this._refreshSeq;
+    const sentToken = this.token;
     try {
       const snap = await this.api("GET", "/api/state");
-      if (this.token && !snap.user) {
+      if (sentToken !== this.token || seq < this._appliedRefreshSeq) {
+        return;
+      }
+      this._appliedRefreshSeq = seq;
+      if (sentToken && !snap.user) {
         this.setToken("");
         this.knownPredStatus = null;
       }
@@ -936,7 +973,7 @@ const app = {
   },
 
   openSlipPopup(marketId, side) {
-    if (!this.state.user) {
+    if (!this.state.user || !this.token) {
       this.openAuthModal();
       return;
     }
@@ -1157,8 +1194,13 @@ const app = {
 
   async confirmSlip(marketId) {
     if (!this.openSlip || this.isSubmittingSlip) return;
+    if (!this.state.user || !this.token) {
+      this.closeModal();
+      this.openAuthModal();
+      return;
+    }
     const m = this.state.markets.find(x => x.id === marketId);
-    const stake = Number(this.openSlip.stake);
+    const stake = roundPts(Number(this.openSlip.stake));
     const userPts = this.state.user ? Number(this.state.user.points || 0) : 0;
     if (!m || m.status !== "OPEN" || !Number.isFinite(stake) || stake < 10 || stake > roundPts(userPts)) {
       this.updateSlipPopupNumbers();
@@ -1172,7 +1214,7 @@ const app = {
       await this.api("POST", "/api/predictions", {
         market_id: marketId,
         side,
-        stake: roundPts(stake),
+        stake,
       });
       this.toast(`Locked ${side} slip!`, "success");
       this.openSlip = null;
@@ -1181,6 +1223,15 @@ const app = {
       await this.refresh();
     } catch (e) {
       this.isSubmittingSlip = false;
+      if (e && e.status === 401) {
+        this.setToken("");
+        this.knownPredStatus = null;
+        this.closeModal();
+        await this.refresh();
+        this.toast("Session expired. Please sign in with Google again.", "error");
+        this.openAuthModal();
+        return;
+      }
       this.updateSlipPopupNumbers();
       this.toast(e.message, "error");
     }
@@ -1266,7 +1317,7 @@ const app = {
       <h1 class="display" style="margin:0 0 14px;font-size:1.4rem">Campus Standings</h1>
       <div class="card" style="margin-bottom:16px">
         <h3 style="margin:0 0 12px;font-size:1rem">House Cup</h3>
-        ${houses.map((h, i) => `
+        ${houses.length ? houses.map((h, i) => `
           <div style="margin-bottom:10px">
             <div style="display:flex;justify-content:space-between;font-size:0.84rem;margin-bottom:4px">
               <span><strong>#${i + 1} ${esc(h.house)}</strong> <span style="color:var(--ink-soft)">(${h.count})</span></span>
@@ -1274,7 +1325,7 @@ const app = {
             </div>
             <div class="pool-bar-track" style="height:8px;background:var(--bg-inset)"><div class="pool-bar-yes" style="width:${Math.max(8, Math.min(100, (Math.max(0, h.points) / maxHouse) * 100))}%"></div></div>
           </div>
-        `).join("")}
+        `).join("") : `<div style="font-size:0.84rem;color:var(--ink-soft)">No houses ranked yet.</div>`}
       </div>
 
       ${me && me.role === "student" && !meInTop && this.state.user_rank ? `
@@ -1289,7 +1340,7 @@ const app = {
           <table class="data-table">
             <thead><tr><th>Rank</th><th>Player</th><th>House</th><th>Settled Wins</th><th>Streak</th><th>Points</th></tr></thead>
             <tbody>
-              ${leaders.map((s, idx) => {
+              ${leaders.length ? leaders.map((s, idx) => {
                 const settledCnt = s.settled_predictions_count ?? s.predictions_count;
                 return `
                   <tr style="${me && s.id === me.id ? "background:var(--yes-soft)" : ""}">
@@ -1301,7 +1352,7 @@ const app = {
                     <td class="mono" style="font-weight:700;color:${s.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(s.points)}</td>
                   </tr>
                 `;
-              }).join("")}
+              }).join("") : `<tr><td colspan="6" style="text-align:center;color:var(--ink-soft)">No players on the leaderboard yet.</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -1409,6 +1460,14 @@ const app = {
       this.toast("Profile saved.", "success");
       await this.refresh();
     } catch (e) {
+      if (e && e.status === 401) {
+        this.setToken("");
+        this.knownPredStatus = null;
+        await this.refresh();
+        this.toast("Session expired. Please sign in with Google again.", "error");
+        this.openAuthModal();
+        return;
+      }
       this.toast(e.message, "error");
     }
   },

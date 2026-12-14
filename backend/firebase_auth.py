@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from google.auth import exceptions as google_exceptions
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 
@@ -14,10 +15,12 @@ try:
     import firebase_admin
     from firebase_admin import auth as fb_auth
     from firebase_admin import credentials as fb_credentials
+    from firebase_admin.exceptions import FirebaseError
 except ImportError:  # pragma: no cover
     firebase_admin = None
     fb_auth = None
     fb_credentials = None
+    FirebaseError = ()
 
 
 class FirebaseTokenVerifier:
@@ -44,16 +47,27 @@ class FirebaseTokenVerifier:
         if not token:
             raise ValueError("Missing Firebase ID token.")
 
-        if self._admin_app is not None and fb_auth is not None:
-            decoded = fb_auth.verify_id_token(token, app=self._admin_app, check_revoked=True)
-        else:
-            if not self.settings.firebase_project_id:
-                raise RuntimeError("Firebase authentication is not configured on the server yet.")
-            decoded = google_id_token.verify_firebase_token(
-                token,
-                self._request,
-                audience=self.settings.firebase_project_id,
-            )
+        try:
+            if self._admin_app is not None and fb_auth is not None:
+                decoded = fb_auth.verify_id_token(
+                    token,
+                    app=self._admin_app,
+                    check_revoked=True,
+                    clock_skew_seconds=10,
+                )
+            else:
+                if not self.settings.firebase_project_id:
+                    raise RuntimeError("Firebase authentication is not configured on the server yet.")
+                decoded = google_id_token.verify_firebase_token(
+                    token,
+                    self._request,
+                    audience=self.settings.firebase_project_id,
+                    clock_skew_in_seconds=10,
+                )
+        except google_exceptions.TransportError as exc:
+            raise RuntimeError("Could not reach Google authentication servers. Please try again.") from exc
+        except (google_exceptions.GoogleAuthError, FirebaseError) as exc:
+            raise ValueError("Invalid or expired Google sign-in token. Please sign in again.") from exc
 
         uid = decoded.get("uid") or decoded.get("user_id") or decoded.get("sub")
         if not uid:

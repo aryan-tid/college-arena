@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from dotenv import load_dotenv
@@ -65,7 +64,7 @@ class Settings:
         return self.firebase_web_config is not None
 
 
-_PLACEHOLDER_SECRETS = {
+PLACEHOLDER_SECRETS = {
     "",
     "change-this-to-a-long-random-hex-secret",
     "replace-with-openssl-rand-hex-32",
@@ -83,10 +82,10 @@ def load_settings() -> Settings:
     sa_path = str((BASE_DIR / sa_raw).resolve()) if (sa_raw and not os.path.isabs(sa_raw)) else sa_raw
 
     secret = os.environ.get("CAMPUS_ARENA_SECRET", "").strip()
-    if secret in _PLACEHOLDER_SECRETS:
+    if secret in PLACEHOLDER_SECRETS:
         if is_prod:
             raise RuntimeError("CAMPUS_ARENA_SECRET must be set to a strong random secret in production.")
-        secret = secrets.token_hex(32)
+        secret = ""
 
     origins_raw = os.environ.get(
         "CAMPUS_ARENA_ALLOWED_ORIGINS",

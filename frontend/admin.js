@@ -63,6 +63,9 @@ const admin = {
   newOptions: ["YES", "NO"],
   editingOptions: [],
   es: null,
+  _refreshSeq: 0,
+  _appliedRefreshSeq: 0,
+  _googleSignInPending: false,
 
   async init() {
     this.applyTheme(localStorage.getItem("ca_theme") || "paper");
@@ -71,10 +74,12 @@ const admin = {
     history.replaceState({ tab: this.tab, sportFilter: this.sportFilter }, "", this.buildHash());
 
     const cfgTask = this.loadConfig().then(() => {
+      if (!this.state) this.render();
       if (this.config.firebase_enabled) {
         this.fbInitPromise = this.initFirebase();
+        return this.fbInitPromise;
       }
-      if (!this.state) this.render();
+      return null;
     });
 
     if (this.token) {
@@ -299,7 +304,13 @@ const admin = {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const err = new Error(data.detail || data.error || `Error (${res.status})`);
+      let msg = data.error || `Error (${res.status})`;
+      if (typeof data.detail === "string" && data.detail) {
+        msg = data.detail;
+      } else if (Array.isArray(data.detail) && data.detail.length) {
+        msg = data.detail.map(d => (d && d.msg ? d.msg : String(d))).join("; ");
+      }
+      const err = new Error(msg);
       err.status = res.status;
       throw err;
     }
@@ -316,9 +327,20 @@ const admin = {
   },
 
   async refresh() {
+    const seq = ++this._refreshSeq;
+    const sentToken = this.token;
     try {
-      this.state = await this.api("GET", "/api/admin/state");
+      const snap = await this.api("GET", "/api/admin/state");
+      if (sentToken !== this.token || seq < this._appliedRefreshSeq) {
+        return;
+      }
+      this._appliedRefreshSeq = seq;
+      this.state = snap;
     } catch (err) {
+      if (sentToken !== this.token || seq < this._appliedRefreshSeq) {
+        return;
+      }
+      this._appliedRefreshSeq = seq;
       if (err && (err.status === 401 || err.status === 403)) {
         this.token = "";
         localStorage.removeItem("ca_admin_token");
@@ -353,14 +375,21 @@ const admin = {
         : appMod.initializeApp(this.config.firebase_config);
       this.fbAuth = authMod.getAuth(fbApp);
       this.fbMod = authMod;
+    } catch (e) {
+      console.warn("Firebase SDK init skipped:", e);
+      return;
+    }
 
-      const redirectResult = await authMod.getRedirectResult(this.fbAuth).catch(() => null);
+    try {
+      const redirectResult = await this.fbMod.getRedirectResult(this.fbAuth);
       if (redirectResult && redirectResult.user) {
         const idToken = await redirectResult.user.getIdToken();
         await this.exchangeFirebaseToken(idToken);
       }
     } catch (e) {
-      console.warn("Firebase SDK init skipped:", e);
+      if (e && e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") {
+        this.toast(e.message || "Google sign-in failed.", "error");
+      }
     }
   },
 
@@ -374,6 +403,7 @@ const admin = {
   },
 
   async signInWithGoogle() {
+    if (this._googleSignInPending) return;
     if (!this.config.firebase_enabled) {
       this.toast("Google Sign-In is waiting for Firebase keys in .env.", "info");
       return;
@@ -383,6 +413,7 @@ const admin = {
       this.toast("Google Sign-In SDK could not load. Please check your connection.", "error");
       return;
     }
+    this._googleSignInPending = true;
     try {
       const provider = new this.fbMod.GoogleAuthProvider();
       provider.setCustomParameters({ prompt: "select_account" });
@@ -392,11 +423,14 @@ const admin = {
     } catch (err) {
       if (err && (err.code === "auth/popup-blocked" || err.code === "auth/operation-not-supported-in-this-environment")) {
         const provider = new this.fbMod.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
         await this.fbMod.signInWithRedirect(this.fbAuth, provider);
         return;
       }
-      if (err && err.code === "auth/popup-closed-by-user") return;
+      if (err && (err.code === "auth/popup-closed-by-user" || err.code === "auth/cancelled-popup-request")) return;
       this.toast(err.message || "Google sign-in failed.", "error");
+    } finally {
+      this._googleSignInPending = false;
     }
   },
 
