@@ -667,8 +667,8 @@ class CampusArenaStore:
                         "mat_football_1",
                         "Football",
                         "Dean's Cup Quarter-Final",
-                        "Mech United",
-                        "CS Rovers",
+                        "Anatomy XI",
+                        "Physiology XI",
                         "LIVE",
                         "Central Turf Pitch",
                         (now_dt - timedelta(minutes=30)).isoformat(),
@@ -711,8 +711,8 @@ class CampusArenaStore:
                         "mat_khokho_1",
                         "Kho Kho",
                         "Floodlight Semis",
-                        "Civil Titans",
-                        "ECE Panthers",
+                        "Batch 2023",
+                        "Batch 2024",
                         "UPCOMING",
                         "Red Clay Arena",
                         (now_dt + timedelta(minutes=45)).isoformat(),
@@ -722,8 +722,8 @@ class CampusArenaStore:
                         "mat_volleyball_1",
                         "Volleyball",
                         "Quad Court Clash",
-                        "BioTech Spikers",
-                        "Aero Falcons",
+                        "Pathology Spikers",
+                        "Pharma Falcons",
                         "UPCOMING",
                         "North Quad Court",
                         (now_dt + timedelta(hours=2)).isoformat(),
@@ -773,7 +773,7 @@ class CampusArenaStore:
                         "mkt_foot_goal",
                         "mat_football_1",
                         "Football",
-                        "Will CS Rovers score an equalizer before full-time?",
+                        "Will Physiology XI score an equalizer before full-time?",
                         "Regulation 90 + stoppage time.",
                         "OPEN",
                         ["YES", "NO"],
@@ -785,7 +785,7 @@ class CampusArenaStore:
                         "Full-Time Match Result: Who takes the Quarter-Final?",
                         "90 mins + stoppage time.",
                         "OPEN",
-                        ["Mech United", "Draw", "CS Rovers"],
+                        ["Anatomy XI", "Draw", "Physiology XI"],
                     ),
                     (
                         "mkt_bad_set3",
@@ -818,7 +818,7 @@ class CampusArenaStore:
                         "mkt_kho_opener",
                         "mat_khokho_1",
                         "Kho Kho",
-                        "Will Civil Titans score 10+ points in their first turn?",
+                        "Will Batch 2023 score 10+ points in their first turn?",
                         "Locks at whistle.",
                         "OPEN",
                         ["YES", "NO"],
@@ -827,8 +827,8 @@ class CampusArenaStore:
                         "mkt_volley_set4",
                         "mat_volleyball_1",
                         "Volleyball",
-                        "Will BioTech Spikers win the match in 4 sets?",
-                        "Settles YES if BioTech takes Set 4.",
+                        "Will Pathology Spikers win the match in 4 sets?",
+                        "Settles YES if Pathology takes Set 4.",
                         "OPEN",
                         ["YES", "NO"],
                     ),
@@ -870,9 +870,9 @@ class CampusArenaStore:
 
             self.place_prediction("usr_stu_rohit", "mkt_foot_goal", "NO", 200)
             self.place_prediction("usr_stu_aarav", "mkt_foot_goal", "YES", 110)
-            self.place_prediction("usr_stu_rohit", "mkt_foot_winner", "Mech United", 150)
+            self.place_prediction("usr_stu_rohit", "mkt_foot_winner", "Anatomy XI", 150)
             self.place_prediction("usr_stu_diya", "mkt_foot_winner", "Draw", 80)
-            self.place_prediction("usr_stu_zoya", "mkt_foot_winner", "CS Rovers", 120)
+            self.place_prediction("usr_stu_zoya", "mkt_foot_winner", "Physiology XI", 120)
 
             self.place_prediction("usr_stu_diya", "mkt_bad_set3", "YES", 180)
             self.place_prediction("usr_stu_zoya", "mkt_bad_set3", "NO", 90)

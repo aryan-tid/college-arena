@@ -1069,6 +1069,30 @@ class CampusArenaFastApiTests(unittest.TestCase):
         updated_mkt = next(m for m in st2["markets"] if m["id"] == open_mkt["id"])
         self.assertEqual(updated_mkt["total_pool"], before_total + 100)
 
+    def test_ux_polish_404_favicon_and_frontend_guards(self) -> None:
+        r_fav = self.client.get("/favicon.ico")
+        self.assertEqual(r_fav.status_code, 200)
+        self.assertIn("image/svg+xml", r_fav.headers.get("content-type", ""))
+
+        r_html_404 = self.client.get("/nonexistent-page", headers={"Accept": "text/html"})
+        self.assertEqual(r_html_404.status_code, 404)
+        self.assertIn("text/html", r_html_404.headers.get("content-type", ""))
+        self.assertIn("Page not found", r_html_404.text)
+
+        r_api_404 = self.client.get("/api/nonexistent-endpoint", headers={"Accept": "application/json"})
+        self.assertEqual(r_api_404.status_code, 404)
+        self.assertIn("application/json", r_api_404.headers.get("content-type", ""))
+
+        app_js = self.client.get("/static/app.js").text
+        admin_js = self.client.get("/static/admin.js").text
+        styles_css = self.client.get("/static/styles.css").text
+        self.assertIn("Schedule TBD", app_js)
+        self.assertIn("No picks yet", app_js)
+        self.assertIn("retry-sync", app_js)
+        self.assertIn("No users yet.", admin_js)
+        self.assertIn("No audit entries yet.", admin_js)
+        self.assertIn("focus-visible", styles_css)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

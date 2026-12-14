@@ -82,7 +82,7 @@ function fmtRelativeSchedule(m) {
       return fmtMatchTime(m.scheduled_at);
     }
   }
-  return "Upcoming";
+  return "Schedule TBD";
 }
 
 function coinSvg(size = 16) {
@@ -128,6 +128,9 @@ const app = {
   _lastSyncAt: 0,
   _reloadingForUpdate: false,
   _lastStateSig: "",
+  _hasLoadedOnce: false,
+  _loadError: "",
+  _lastFocusEl: null,
   _googleSignInPending: false,
 
   hydrateFromLocalCache() {
@@ -271,11 +274,32 @@ const app = {
     });
 
     document.addEventListener("keydown", (ev) => {
+      const modalRoot = document.getElementById("modalRoot");
       if (ev.key === "Escape") {
-        if (document.getElementById("modalRoot").innerHTML) {
+        if (modalRoot && modalRoot.innerHTML) {
           this.closeModal();
         } else if (document.getElementById("drawerRoot").innerHTML) {
           this.toggleDrawer(false);
+        }
+        return;
+      }
+      if (ev.key === "Tab" && modalRoot && modalRoot.innerHTML) {
+        const card = modalRoot.querySelector(".modal-card");
+        if (!card) return;
+        const focusables = [...card.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+        if (!focusables.length) {
+          ev.preventDefault();
+          card.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && (document.activeElement === first || document.activeElement === card)) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
         }
       }
     });
@@ -357,6 +381,9 @@ const app = {
       } else if (action === "set-slip-filter") {
         this.slipFilter = el.dataset.filter || "ALL";
         this.renderSlipsListOnly();
+      } else if (action === "retry-sync") {
+        this._loadError = "";
+        this.refresh();
       }
     });
 
@@ -382,7 +409,11 @@ const app = {
   },
 
   buildHash() {
-    const sp = this.sportFilter && this.sportFilter !== "All" ? `/${encodeURIComponent(this.sportFilter)}` : "";
+    if (this.view === "notfound") return window.location.hash || "#notfound";
+    const supportsSport = this.view === "arena" || this.view === "matches";
+    const sp = supportsSport && this.sportFilter && this.sportFilter !== "All"
+      ? `/${encodeURIComponent(this.sportFilter)}`
+      : "";
     const params = new URLSearchParams();
     if (this.view === "arena" && this.matchFilter) params.set("match", this.matchFilter);
     if (this.view === "arena" && this.highlightPollId) params.set("poll", this.highlightPollId);
@@ -405,16 +436,18 @@ const app = {
     const raw = (window.location.hash || "#home").slice(1);
     const [pathPart, queryPart] = raw.split("?");
     const [v, s] = pathPart.split("/");
-    if (["home", "arena", "matches", "leaderboard", "profile", "ledger"].includes(v)) {
+    if (!v) {
+      this.view = "home";
+    } else if (["home", "arena", "matches", "leaderboard", "profile", "ledger"].includes(v)) {
       this.view = v;
     } else if (v === "standings") {
       this.view = "leaderboard";
     } else if (v === "scores") {
       this.view = "matches";
     } else {
-      this.view = "home";
+      this.view = "notfound";
     }
-    if (s) {
+    if (s && (this.view === "arena" || this.view === "matches")) {
       const dec = decodeURIComponent(s);
       this.sportFilter = SPORTS.includes(dec) || dec === "All" ? dec : "All";
     } else {
@@ -706,6 +739,8 @@ const app = {
       }
       this._appliedRefreshSeq = seq;
       this._lastSyncAt = Date.now();
+      this._hasLoadedOnce = true;
+      this._loadError = "";
       if (sentToken && !snap.user) {
         this.setToken("");
         this.knownPredStatus = null;
@@ -749,7 +784,11 @@ const app = {
         this.updateSlipPopupNumbers();
       }
     } catch (err) {
-      this.toast(err.message || "Could not sync with server.", "error");
+      this._loadError = err.message || "Could not sync with server.";
+      this.toast(this._loadError, "error");
+      if (!this._hasLoadedOnce && !this.state.matches.length && !this.state.markets.length) {
+        this.render();
+      }
     }
   },
 
@@ -774,9 +813,20 @@ const app = {
   },
 
   go(view, sport = null, push = true, matchId = "") {
-    this.view = view === "standings" ? "leaderboard" : view;
-    if (sport !== null) this.sportFilter = sport;
+    const nextView = view === "standings" ? "leaderboard" : view;
+    const prevView = this.view;
+    this.view = nextView;
+    const supportsSport = this.view === "arena" || this.view === "matches";
+    if (sport !== null) {
+      this.sportFilter = supportsSport ? sport : "All";
+    } else if (!supportsSport || nextView !== prevView) {
+      this.sportFilter = "All";
+    }
     this.matchFilter = this.view === "arena" ? (matchId || "") : "";
+    if (this.view === "arena" && this.matchFilter) {
+      this.arenaChip = "ALL";
+      this.arenaSearch = "";
+    }
     if (this.view !== "arena") this.highlightPollId = "";
     this.toggleDrawer(false);
     this.syncNavHighlight();
@@ -1008,12 +1058,31 @@ const app = {
   render() {
     this.renderHeaderRight();
     const main = document.getElementById("appMain");
+    if (this._loadError && !this._hasLoadedOnce && !this.state.matches.length && !this.state.markets.length) {
+      main.innerHTML = `
+        <div class="empty-state">
+          <h2 class="display" style="margin-top:0">Could not load matches &amp; polls</h2>
+          <p>${esc(this._loadError)}</p>
+          <button class="btn btn-primary" type="button" data-action="retry-sync">Retry</button>
+        </div>
+      `;
+      return;
+    }
     if (this.view === "home") this.renderHome(main);
     else if (this.view === "arena") this.renderArena(main);
     else if (this.view === "matches") this.renderMatches(main);
     else if (this.view === "leaderboard") this.renderLeaderboard(main);
     else if (this.view === "ledger") this.renderLedger(main);
     else if (this.view === "profile") this.renderProfile(main);
+    else if (this.view === "notfound") {
+      main.innerHTML = `
+        <div class="empty-state">
+          <h2 class="display" style="margin-top:0">Page not found</h2>
+          <p>This link does not match any screen in GMC Hingoli Sports.</p>
+          <button class="btn btn-primary" type="button" data-action="go" data-view="home">Back to Home</button>
+        </div>
+      `;
+    }
   },
 
   renderHeaderRight() {
@@ -1103,11 +1172,11 @@ const app = {
       </div>
 
       ${liveMatches.length ? `
-        <div class="grid-2" style="margin-bottom:22px">
+        <div class="${liveMatches.length === 1 ? "" : "grid-2"}" style="margin-bottom:22px">
           ${liveMatches.slice(0, 4).map(m => this.renderMatchPreviewCard(m)).join("")}
         </div>
       ` : upcomingMatches.length ? `
-        <div class="grid-2" style="margin-bottom:22px">
+        <div class="${upcomingMatches.length === 1 ? "" : "grid-2"}" style="margin-bottom:22px">
           ${upcomingMatches.slice(0, 4).map(m => this.renderMatchPreviewCard(m)).join("")}
         </div>
       ` : `
@@ -1130,10 +1199,10 @@ const app = {
           const live = this.state.matches.some(m => m.sport === sp && m.status === "LIVE");
           const openCnt = this.state.markets.filter(m => m.sport === sp && m.status === "OPEN").length;
           return `
-            <button class="sport-tile" type="button" data-action="go" data-view="arena" data-sport="${esc(sp)}">
+            <button class="sport-tile ${!live && openCnt === 0 ? "is-empty" : ""}" type="button" data-action="go" data-view="arena" data-sport="${esc(sp)}">
               <div style="display:flex;justify-content:space-between;align-items:center;width:100%">
                 <div class="sport-icon-box">${meta.icon}</div>
-                ${live ? `<span class="badge badge-live">LIVE</span>` : `<span class="badge">${openCnt}</span>`}
+                ${live ? `<span class="badge badge-live">LIVE</span>` : ""}
               </div>
               <div>
                 <div style="font-weight:700;font-size:0.94rem">${esc(sp)}</div>
@@ -1192,18 +1261,27 @@ const app = {
   renderArenaListHtml() {
     const matchMap = Object.fromEntries(this.state.matches.map(m => [m.id, m]));
     const { active, settled } = this.getFilteredArenaMarkets();
+    const resetSportBtn = this.sportFilter !== "All"
+      ? `<div style="margin-top:10px"><button class="btn btn-sm" type="button" data-action="set-sport" data-sport="All">Show all sports</button></div>`
+      : "";
     if (this.arenaChip === "CLOSED" || this.arenaChip === "CANCELLED") {
       const combined = [...active, ...settled];
       const emptyLabel = this.arenaChip === "CANCELLED" ? "cancelled" : "closed";
       return combined.length
         ? `<div class="grid-2">${combined.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}</div>`
-        : `<div class="empty-state">No ${emptyLabel} polls in ${esc(this.sportFilter)}.</div>`;
+        : `<div class="empty-state">No ${emptyLabel} polls in ${esc(this.sportFilter)}.${resetSportBtn}</div>`;
     }
-    const showSettledList = this.showSettled || Boolean(this.highlightPollId && settled.some(m => m.id === this.highlightPollId));
+    const autoShowMatchSettled = Boolean(this.matchFilter && !active.length && settled.length);
+    const showSettledList = this.showSettled || autoShowMatchSettled || Boolean(this.highlightPollId && settled.some(m => m.id === this.highlightPollId));
+    const emptyMsg = settled.length
+      ? `No open polls in ${esc(this.sportFilter)} right now — check Closed &amp; Settled below.`
+      : `No matching polls in ${esc(this.sportFilter)}.`;
     return `
       ${active.length
         ? `<div class="grid-2">${active.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}</div>`
-        : `<div class="empty-state">No matching open polls in ${esc(this.sportFilter)}.</div>`}
+        : autoShowMatchSettled
+          ? ""
+          : `<div class="empty-state">${emptyMsg}${resetSportBtn}</div>`}
       ${settled.length ? `
         <button class="settled-toggle" type="button" aria-expanded="${showSettledList}" data-action="toggle-settled">
           <span>Closed &amp; Settled <span class="mono" style="color:var(--ink-soft);font-weight:600">(${settled.length})</span></span>
@@ -1330,15 +1408,23 @@ const app = {
               ${m.status === "LOCKED" ? "🔒 Closed · Awaiting Result" : m.status === "VOIDED" ? "Cancelled · 1.0x Refund" : `Settled: ${esc(m.outcome)}`}
             </div>
           `}
-          <div class="pool-bar-track" style="height:5px;margin-bottom:5px">
-            <div class="pool-bar-yes" style="width:${m.total_pool > 0 ? m.yes_pct : 50}%"></div>
-            <div class="pool-bar-no"></div>
-          </div>
-          <div style="display:flex;justify-content:space-between;font-size:0.72rem;color:var(--ink-soft)">
-            <span class="mono">${m.yes_pct}% ${esc(yesLabel)}</span>
-            <span class="mono">${fmtPts(m.total_pool)} pts pool</span>
-            <span class="mono">${m.no_pct}% ${esc(noLabel)}</span>
-          </div>
+          ${m.total_pool > 0 ? `
+            <div class="pool-bar-track" style="height:5px;margin-bottom:5px">
+              <div class="pool-bar-yes" style="width:${m.yes_pct}%"></div>
+              <div class="pool-bar-no"></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:0.72rem;color:var(--ink-soft)">
+              <span class="mono">${m.yes_pct}% ${esc(yesLabel)}</span>
+              <span class="mono">${fmtPts(m.total_pool)} pts pool</span>
+              <span class="mono">${m.no_pct}% ${esc(noLabel)}</span>
+            </div>
+          ` : `
+            <div class="pool-bar-track is-empty" style="height:5px;margin-bottom:5px"></div>
+            <div style="display:flex;justify-content:space-between;font-size:0.72rem;color:var(--ink-soft)">
+              <span>No picks yet</span>
+              <span class="mono">0 pts pool</span>
+            </div>
+          `}
         ` : `
           <div class="mcq-list" style="margin-bottom:4px">
             ${opts.map(o => {
@@ -1383,11 +1469,8 @@ const app = {
   },
 
   openSlipPopup(marketId, side) {
-    if (!this.state.user || !this.token) {
-      this.openAuthModal();
-      return;
-    }
-    const pts = Number(this.state.user.points || 0);
+    const isSignedIn = Boolean(this.state.user && this.token);
+    const pts = isSignedIn ? Number(this.state.user.points || 0) : 1000;
     const def = pts >= 10 ? Math.min(100, Math.floor(pts)) : Math.max(0, Math.floor(pts));
     this.openSlip = { marketId, side, stake: def };
     this.isSubmittingSlip = false;
@@ -1437,9 +1520,10 @@ const app = {
     return { opts, updatedOpts, stake, curWin, curLose, curTotal, curMult, newWin, newTotal, projPay, projMult };
   },
 
-  getSlipButtonState(m, side, stake, userPts) {
+  getSlipButtonState(m, side, stake, userPts, isSignedIn = true) {
     if (this.isSubmittingSlip) return { disabled: true, label: "Locking..." };
     if (m.status !== "OPEN") return { disabled: true, label: `Market ${m.status}` };
+    if (!isSignedIn) return { disabled: false, label: `Sign in to Lock ${side} · ${fmtPts(stake || 100)} pts` };
     if (userPts < 10) return { disabled: true, label: "Need at least 10 pts" };
     if (!Number.isFinite(stake) || stake < 10) return { disabled: true, label: "Min stake 10 pts" };
     if (stake > roundPts(userPts)) return { disabled: true, label: "Insufficient points" };
@@ -1456,9 +1540,10 @@ const app = {
     const isBinaryYN = m.is_binary_yes_no !== false && (
       !m.options || m.options.map(o => o.label.toUpperCase()).join(",") === "YES,NO"
     );
-    const userPts = this.state.user ? Number(this.state.user.points || 0) : 0;
+    const isSignedIn = Boolean(this.state.user && this.token);
+    const userPts = isSignedIn ? Number(this.state.user.points || 0) : 1000;
     const maxStake = Math.floor(userPts * 100) / 100;
-    const btnState = this.getSlipButtonState(m, side, math.stake, userPts);
+    const btnState = this.getSlipButtonState(m, side, math.stake, userPts, isSignedIn);
 
     this.openModal(`
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
@@ -1498,7 +1583,7 @@ const app = {
         <div style="margin-bottom:10px">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
             <label class="form-label" for="popupStakeInput" style="margin:0">Apply Points</label>
-            <span class="mono" style="font-size:0.74rem;color:${userPts < 10 ? "var(--no)" : "var(--ink-soft)"}">Avail: ${fmtPts(userPts)} pts</span>
+            <span class="mono" style="font-size:0.74rem;color:${isSignedIn && userPts < 10 ? "var(--no)" : "var(--ink-soft)"}">${isSignedIn ? `Avail: ${fmtPts(userPts)} pts` : "Previewing with 1,000 free pts"}</span>
           </div>
           <div class="chip-row" style="margin-top:0">
             ${[50, 100, 250, 500].map(c => `<button class="stake-chip ${Number(this.openSlip.stake) === c ? "active" : ""}" type="button" ${userPts < c ? "disabled" : ""} data-action="set-stake-chip" data-stake="${c}">${c}</button>`).join("")}
@@ -1528,10 +1613,12 @@ const app = {
           <span style="color:var(--yes)">${esc(y.label)} ${y.pct}% (${fmtPts(y.newPool)} pts)</span>
           <span style="color:var(--no)">(${fmtPts(n.newPool)} pts) ${n.pct}% ${esc(n.label)}</span>
         </div>
-        <div class="pool-bar-track" style="height:8px;margin-bottom:5px">
-          <div class="pool-bar-yes" style="width:${math.newTotal > 0 ? y.pct : 50}%"></div>
-          <div class="pool-bar-no"></div>
-        </div>
+        ${math.newTotal > 0 ? `
+          <div class="pool-bar-track" style="height:8px;margin-bottom:5px">
+            <div class="pool-bar-yes" style="width:${y.pct}%"></div>
+            <div class="pool-bar-no"></div>
+          </div>
+        ` : `<div class="pool-bar-track is-empty" style="height:8px;margin-bottom:5px"></div>`}
         <div style="display:flex;justify-content:space-between;font-size:0.71rem;color:var(--ink-soft)">
           <span>${math.stake > 0 ? `Includes your +${fmtPts(math.stake)} on ${esc(side)}` : "Live crowd split"}</span>
           <span class="mono">Total ${fmtPts(math.newTotal)} pts</span>
@@ -1602,8 +1689,9 @@ const app = {
       !m.options || m.options.map(o => o.label.toUpperCase()).join(",") === "YES,NO"
     );
     const math = this.computeSlipMath(m, side, this.openSlip.stake);
-    const userPts = this.state.user ? Number(this.state.user.points || 0) : 0;
-    const btnState = this.getSlipButtonState(m, side, math.stake, userPts);
+    const isSignedIn = Boolean(this.state.user && this.token);
+    const userPts = isSignedIn ? Number(this.state.user.points || 0) : 1000;
+    const btnState = this.getSlipButtonState(m, side, math.stake, userPts, isSignedIn);
 
     const vizEl = document.getElementById("popupPoolViz");
     const simEl = document.getElementById("popupSimBox");
@@ -1768,15 +1856,16 @@ const app = {
             <tbody>
               ${leaders.length ? leaders.map((s, idx) => {
                 const settledCnt = s.settled_predictions_count ?? s.predictions_count;
+                const streakLabel = s.current_streak > 0 ? `${s.current_streak} 🔥` : "0";
                 return `
                   <tr style="${me && s.id === me.id ? "background:var(--yes-soft)" : ""}">
                     <td class="mono" style="font-weight:700;width:44px">${idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`}</td>
                     <td>
                       <strong>${esc(s.display_name)}</strong>
-                      <div class="lb-mobile-sub mono">${s.wins_count}/${settledCnt} wins · ${s.current_streak} 🔥</div>
+                      <div class="lb-mobile-sub mono">${s.wins_count}/${settledCnt} wins · ${streakLabel}</div>
                     </td>
                     <td class="mono col-hide-sm">${s.wins_count}/${settledCnt}</td>
-                    <td class="mono col-hide-sm">${s.current_streak} 🔥</td>
+                    <td class="mono col-hide-sm">${streakLabel}</td>
                     <td class="mono" style="text-align:right;font-weight:700;color:${s.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(s.points)}</td>
                   </tr>
                 `;
@@ -2148,25 +2237,41 @@ const app = {
   },
 
   openModal(html) {
-    document.getElementById("modalRoot").innerHTML = `
+    const root = document.getElementById("modalRoot");
+    if (!root.innerHTML) {
+      this._lastFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    root.innerHTML = `
       <div class="modal-backdrop">
-        <div class="modal-card" role="dialog" aria-modal="true">${html}</div>
+        <div class="modal-card" role="dialog" aria-modal="true" tabindex="-1">${html}</div>
       </div>
     `;
+    const card = root.querySelector(".modal-card");
+    if (card) {
+      const first = card.querySelector("button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]");
+      (first || card).focus({ preventScroll: true });
+    }
   },
 
   closeModal() {
     this.openSlip = null;
     this.isSubmittingSlip = false;
     document.getElementById("modalRoot").innerHTML = "";
+    if (this._lastFocusEl && this._lastFocusEl.isConnected) {
+      this._lastFocusEl.focus({ preventScroll: true });
+    }
+    this._lastFocusEl = null;
   },
 
   openRulesModal() {
     this.openModal(`
-      <h2 class="display" style="margin:0 0 8px">How GMC Hingoli Sports Works</h2>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+        <h2 class="display" style="margin:0">How GMC Hingoli Sports Works</h2>
+        <button class="btn btn-sm" type="button" data-action="close-modal" aria-label="Close">✕</button>
+      </div>
       <ul style="margin:0 0 14px;padding-left:18px;font-size:0.88rem;color:var(--ink-muted);display:flex;flex-direction:column;gap:6px">
         <li>Every new player receives <strong>1,000 free points</strong> (zero real money).</li>
-        <li>Pick an option. Once locked, slips cannot be edited or canceled.</li>
+        <li>Pick an option in any open poll. Once locked, predictions (slips) cannot be edited or canceled.</li>
         <li>Winners split <strong>100% of the losing pool</strong> proportionally.</li>
         <li>If all points are on only one side (1-sided) or a poll is voided, everyone gets a <strong>1.0x refund</strong>.</li>
       </ul>

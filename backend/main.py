@@ -15,9 +15,10 @@ from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 from backend.config import BASE_DIR, Settings, load_settings
@@ -303,6 +304,36 @@ def create_app(
     @app.get("/admin/", include_in_schema=False)
     def serve_admin_portal() -> HTMLResponse:
         return HTMLResponse(cached_admin_html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="8" fill="#184e38"/>'
+            '<path d="M10 9H8.5a2.5 2.5 0 0 0 0 5H10m12-5h1.5a2.5 2.5 0 0 1 0 5H22M9 24h14M13.5 18.5V21c0 .6-.5 1-1 1.3-.9.4-1.5 1.1-1.5 1.7m7.5-5.5V21c0 .6.5 1 1 1.3.9.4 1.5 1.1 1.5 1.7M22 8H10v6a6 6 0 0 0 12 0V8Z" '
+            'fill="none" stroke="#fffdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+            "</svg>"
+        )
+        return Response(svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.exception_handler(StarletteHTTPException)
+    async def handle_http_exception(request: Request, exc: StarletteHTTPException):
+        accept = (request.headers.get("accept") or "").lower()
+        if exc.status_code == 404 and not request.url.path.startswith("/api/") and "text/html" in accept:
+            html_404 = (
+                '<!DOCTYPE html><html lang="en" data-theme="paper"><head>'
+                '<meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />'
+                "<title>Page Not Found — GMC Hingoli Sports</title>"
+                f'<link rel="stylesheet" href="/static/styles.css?v={asset_version}" />'
+                "</head><body><div class=\"app-shell\" style=\"padding-top:48px\">"
+                '<div class="empty-state" style="max-width:460px;margin:0 auto">'
+                '<h1 class="display" style="margin:0 0 8px">Page not found</h1>'
+                '<p style="margin:0 0 16px">The page you requested does not exist on GMC Hingoli Sports.</p>'
+                '<a class="btn btn-primary" href="/">Back to Home</a>'
+                "</div></div></body></html>"
+            )
+            return HTMLResponse(html_404, status_code=404)
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
     # ---------- Public Config & State ----------
 

@@ -73,12 +73,15 @@ const admin = {
   _refreshSeq: 0,
   _appliedRefreshSeq: 0,
   _googleSignInPending: false,
+  _lastFocusEl: null,
 
   async init() {
     this.applyTheme(localStorage.getItem("ca_theme") || "paper");
     this.restoreFromLocation();
     this.bindGlobalEvents();
-    history.replaceState({ tab: this.tab, sportFilter: this.sportFilter }, "", this.buildHash());
+    if (this.token) {
+      history.replaceState({ tab: this.tab, sportFilter: this.sportFilter }, "", this.buildHash());
+    }
 
     const cfgTask = this.loadConfig().then(() => {
       if (!this.state) this.render();
@@ -120,9 +123,30 @@ const admin = {
     });
 
     document.addEventListener("keydown", (ev) => {
+      const modalRoot = document.getElementById("modalRoot");
       if (ev.key === "Escape") {
-        if (document.getElementById("modalRoot").innerHTML) this.closeModal();
+        if (modalRoot && modalRoot.innerHTML) this.closeModal();
         this.closeAllMenus();
+        return;
+      }
+      if (ev.key === "Tab" && modalRoot && modalRoot.innerHTML) {
+        const card = modalRoot.querySelector(".modal-card");
+        if (!card) return;
+        const focusables = [...card.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+        if (!focusables.length) {
+          ev.preventDefault();
+          card.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (ev.shiftKey && (document.activeElement === first || document.activeElement === card)) {
+          ev.preventDefault();
+          last.focus();
+        } else if (!ev.shiftKey && document.activeElement === last) {
+          ev.preventDefault();
+          first.focus();
+        }
       }
     });
 
@@ -431,6 +455,7 @@ const admin = {
     this.token = res.token;
     localStorage.setItem("ca_admin_token", this.token);
     this.toast("Unlocked.", "success");
+    history.replaceState({ tab: this.tab, sportFilter: this.sportFilter }, "", this.buildHash());
     this.connectSSE();
     await this.refresh();
   },
@@ -761,7 +786,7 @@ const admin = {
           <table class="data-table">
             <thead><tr><th>Name</th><th>House</th><th>Points</th><th>Actions</th></tr></thead>
             <tbody>
-              ${users.map(u => `
+              ${users.length ? users.map(u => `
                 <tr>
                   <td>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -789,7 +814,7 @@ const admin = {
                     </div>
                   </td>
                 </tr>
-              `).join("")}
+              `).join("") : `<tr><td colspan="4" style="text-align:center;color:var(--ink-soft)">No users yet.</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -805,14 +830,14 @@ const admin = {
           <table class="data-table">
             <thead><tr><th>Action</th><th>Target</th><th>Details</th><th>When</th></tr></thead>
             <tbody>
-              ${audits.map(a => `
+              ${audits.length ? audits.map(a => `
                 <tr>
                   <td><span class="badge">${esc(a.action)}</span></td>
                   <td class="mono" style="font-size:0.74rem">${esc(a.target_type)}:${esc(a.target_id)}</td>
                   <td style="font-size:0.73rem;color:var(--ink-muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.details_json)}</td>
                   <td style="font-size:0.75rem">${fmtTimeAgo(a.created_at)}</td>
                 </tr>
-              `).join("")}
+              `).join("") : `<tr><td colspan="4" style="text-align:center;color:var(--ink-soft)">No audit entries yet.</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -823,14 +848,14 @@ const admin = {
           <table class="data-table">
             <thead><tr><th>Student</th><th>Pick</th><th>Stake</th><th>Status</th></tr></thead>
             <tbody>
-              ${preds.slice(0, 40).map(p => `
+              ${preds.length ? preds.slice(0, 40).map(p => `
                 <tr>
                   <td>${esc(p.display_name)} ${p.is_test_user ? `<span class="badge badge-locked">TEST</span>` : ""}</td>
                   <td><strong>${esc(p.side)}</strong></td>
                   <td class="mono">${fmtPts(p.stake)}</td>
                   <td><span class="badge">${esc(p.status)}</span></td>
                 </tr>
-              `).join("")}
+              `).join("") : `<tr><td colspan="4" style="text-align:center;color:var(--ink-soft)">No prediction slips yet.</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -840,13 +865,28 @@ const admin = {
 
   /* ---------- Modals ---------- */
   openModal(html) {
-    document.getElementById("modalRoot").innerHTML = `
+    const root = document.getElementById("modalRoot");
+    if (!root.innerHTML) {
+      this._lastFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
+    root.innerHTML = `
       <div class="modal-backdrop">
-        <div class="modal-card" role="dialog" aria-modal="true">${html}</div>
+        <div class="modal-card" role="dialog" aria-modal="true" tabindex="-1">${html}</div>
       </div>
     `;
+    const card = root.querySelector(".modal-card");
+    if (card) {
+      const first = card.querySelector("button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]");
+      (first || card).focus({ preventScroll: true });
+    }
   },
-  closeModal() { document.getElementById("modalRoot").innerHTML = ""; },
+  closeModal() {
+    document.getElementById("modalRoot").innerHTML = "";
+    if (this._lastFocusEl && this._lastFocusEl.isConnected) {
+      this._lastFocusEl.focus({ preventScroll: true });
+    }
+    this._lastFocusEl = null;
+  },
 
   openNewMarketModal() {
     const defaultSport = this.sportFilter !== "All" ? this.sportFilter : SPORTS[0];
