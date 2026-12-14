@@ -85,13 +85,6 @@ function fmtRelativeSchedule(m) {
   return "Upcoming";
 }
 
-function greeting() {
-  const h = new Date().getHours();
-  if (h < 12) return "Morning";
-  if (h < 17) return "Afternoon";
-  return "Tonight";
-}
-
 function coinSvg(size = 16) {
   return `<svg class="coin-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <circle cx="12" cy="12" r="9.5" fill="var(--gold-soft)" stroke="var(--gold)" stroke-width="2"/>
@@ -127,6 +120,7 @@ const app = {
   sseConnectedOnce: false,
   _refreshSeq: 0,
   _appliedRefreshSeq: 0,
+  _lastStateSig: "",
   _googleSignInPending: false,
 
   async init() {
@@ -174,7 +168,7 @@ const app = {
       if (document.getElementById("modalRoot").innerHTML) this.closeModal();
       if (document.getElementById("drawerRoot").innerHTML) this.toggleDrawer(false);
       if (ev.state && ev.state.view) {
-        this.view = ev.state.view;
+        this.view = ev.state.view === "standings" ? "leaderboard" : ev.state.view;
         this.sportFilter = ev.state.sportFilter || "All";
         this.matchFilter = ev.state.matchFilter || "";
       } else {
@@ -183,6 +177,7 @@ const app = {
       this.openSlip = null;
       this.syncNavHighlight();
       this.render();
+      this.triggerViewAnim();
     });
 
     document.addEventListener("keydown", (ev) => {
@@ -237,7 +232,7 @@ const app = {
         this.signOut();
       } else if (action === "set-match-status") {
         this.matchStatusFilter = el.dataset.status || "ALL";
-        this.render();
+        this.renderMatchesListOnly();
       } else if (action === "set-sport") {
         this.setSportFilter(el.dataset.sport || "All");
       } else if (action === "clear-match-filter") {
@@ -246,13 +241,16 @@ const app = {
         this.render();
       } else if (action === "set-arena-chip") {
         this.arenaChip = el.dataset.chip || "ALL";
-        this.render();
+        this.syncArenaChipButtons();
+        this.renderArenaListOnly();
       } else if (action === "clear-arena-search") {
         this.arenaSearch = "";
-        this.render();
+        const inp = document.getElementById("arenaSearchInput");
+        if (inp) inp.value = "";
+        this.syncArenaSearchClear();
+        this.renderArenaListOnly();
       } else if (action === "toggle-settled") {
-        this.showSettled = !this.showSettled;
-        this.render();
+        this.toggleSettledInPlace();
       } else if (action === "open-slip") {
         this.openSlipPopup(el.dataset.marketId, el.dataset.side);
       } else if (action === "switch-slip-option") {
@@ -268,7 +266,7 @@ const app = {
         this.toggleLedgerDetail(el.dataset.ledgerId);
       } else if (action === "set-slip-filter") {
         this.slipFilter = el.dataset.filter || "ALL";
-        this.render();
+        this.renderSlipsListOnly();
       }
     });
 
@@ -278,6 +276,7 @@ const app = {
         this.setSlipStake(target.value, false);
       } else if (target.id === "arenaSearchInput") {
         this.arenaSearch = target.value;
+        this.syncArenaSearchClear();
         this.renderArenaListOnly();
       }
     });
@@ -316,8 +315,10 @@ const app = {
     const raw = (window.location.hash || "#home").slice(1);
     const [pathPart, queryPart] = raw.split("?");
     const [v, s] = pathPart.split("/");
-    if (["home", "arena", "matches", "standings", "profile", "ledger"].includes(v)) {
+    if (["home", "arena", "matches", "leaderboard", "profile", "ledger"].includes(v)) {
       this.view = v;
+    } else if (v === "standings") {
+      this.view = "leaderboard";
     } else if (v === "scores") {
       this.view = "matches";
     } else {
@@ -519,6 +520,9 @@ const app = {
       }
 
       const prev = this.lastBalance;
+      const nextSig = JSON.stringify(snap);
+      const changed = nextSig !== this._lastStateSig;
+      this._lastStateSig = nextSig;
       this.state = snap;
 
       if (snap.user) {
@@ -537,13 +541,15 @@ const app = {
         this.knownPredStatus = null;
       }
 
-      if (this.view === "arena" && document.activeElement?.id === "arenaSearchInput") {
-        this.renderHeaderRight();
-        this.renderArenaListOnly();
-      } else if (!this.isMainInputFocused()) {
-        this.render();
-      } else {
-        this.renderHeaderRight();
+      if (changed) {
+        if (this.view === "arena" && document.activeElement?.id === "arenaSearchInput") {
+          this.renderHeaderRight();
+          this.renderArenaListOnly();
+        } else if (!this.isMainInputFocused()) {
+          this.render();
+        } else {
+          this.renderHeaderRight();
+        }
       }
 
       if (this.openSlip && document.getElementById("popupSimBox")) {
@@ -566,16 +572,25 @@ const app = {
     this.toggleDrawer(false);
   },
 
+  triggerViewAnim() {
+    const main = document.getElementById("appMain");
+    if (!main) return;
+    main.classList.remove("view-enter");
+    void main.offsetWidth;
+    main.classList.add("view-enter");
+  },
+
   go(view, sport = null, push = true, matchId = "") {
-    this.view = view;
+    this.view = view === "standings" ? "leaderboard" : view;
     if (sport !== null) this.sportFilter = sport;
-    this.matchFilter = view === "arena" ? (matchId || "") : "";
-    if (view !== "arena") this.highlightPollId = "";
+    this.matchFilter = this.view === "arena" ? (matchId || "") : "";
+    if (this.view !== "arena") this.highlightPollId = "";
     this.toggleDrawer(false);
     this.syncNavHighlight();
     if (push) this.pushHistory();
     window.scrollTo({ top: 0, behavior: "smooth" });
     this.render();
+    this.triggerViewAnim();
   },
 
   setSportFilter(sport) {
@@ -595,21 +610,88 @@ const app = {
     this.syncNavHighlight();
     this.pushHistory();
     this.render();
+    this.triggerViewAnim();
     this.scrollToHighlightedPoll();
   },
 
   toggleSlipDetail(id) {
     if (!id) return;
-    if (this.expandedSlips.has(id)) this.expandedSlips.delete(id);
-    else this.expandedSlips.add(id);
-    this.render();
+    const opening = !this.expandedSlips.has(id);
+    if (opening) this.expandedSlips.add(id);
+    else this.expandedSlips.delete(id);
+
+    const card = document.querySelector(`[data-slip-card="${CSS.escape(id)}"]`);
+    if (!card) return;
+    const btn = card.querySelector('[data-action="toggle-slip"]');
+    const host = card.querySelector(".slip-detail-host");
+    if (btn) {
+      btn.setAttribute("aria-expanded", opening ? "true" : "false");
+      btn.innerHTML = `<span>${opening ? "Hide details" : "Details"}</span><span class="mono">${opening ? "▾" : "▸"}</span>`;
+    }
+    if (host) {
+      if (opening) {
+        const slip = this.state.user_predictions.find(p => p.id === id);
+        host.innerHTML = slip ? `<div class="drawer-animate">${this.renderSlipDetailHtml(slip)}</div>` : "";
+      } else {
+        host.innerHTML = "";
+      }
+    }
   },
 
   toggleLedgerDetail(id) {
     if (!id) return;
-    if (this.expandedLedger.has(id)) this.expandedLedger.delete(id);
-    else this.expandedLedger.add(id);
-    this.render();
+    const opening = !this.expandedLedger.has(id);
+    if (opening) this.expandedLedger.add(id);
+    else this.expandedLedger.delete(id);
+
+    const row = document.querySelector(`[data-ledger-row="${CSS.escape(id)}"]`);
+    if (!row) return;
+    const btn = row.querySelector('[data-action="toggle-ledger"]');
+    const chev = row.querySelector(".ledger-chevron");
+    const host = row.querySelector(".ledger-detail-host");
+    if (btn) btn.setAttribute("aria-expanded", opening ? "true" : "false");
+    if (chev) chev.textContent = opening ? "▾" : "▸";
+    if (host) {
+      if (opening) {
+        const entry = this.state.user_ledger.find(l => l.id === id);
+        host.innerHTML = entry ? `<div class="drawer-animate">${this.renderLedgerDetailHtml(entry)}</div>` : "";
+      } else {
+        host.innerHTML = "";
+      }
+    }
+  },
+
+  toggleSettledInPlace() {
+    this.showSettled = !this.showSettled;
+    const btn = document.querySelector('[data-action="toggle-settled"]');
+    const host = document.getElementById("settledSectionHost");
+    if (!btn || !host) {
+      this.renderArenaListOnly();
+      return;
+    }
+    btn.setAttribute("aria-expanded", this.showSettled ? "true" : "false");
+    const chev = btn.querySelector(".settled-chevron");
+    if (chev) chev.textContent = this.showSettled ? "▾" : "▸";
+    if (this.showSettled) {
+      const matchMap = Object.fromEntries(this.state.matches.map(m => [m.id, m]));
+      const { settled } = this.getFilteredArenaMarkets();
+      host.innerHTML = settled.length
+        ? `<div class="settled-section drawer-animate grid-2">${settled.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}</div>`
+        : "";
+    } else {
+      host.innerHTML = "";
+    }
+  },
+
+  syncArenaChipButtons() {
+    document.querySelectorAll('[data-action="set-arena-chip"]').forEach(b => {
+      b.classList.toggle("active", b.dataset.chip === this.arenaChip);
+    });
+  },
+
+  syncArenaSearchClear() {
+    const clearBtn = document.getElementById("arenaSearchClearBtn");
+    if (clearBtn) clearBtn.classList.toggle("hidden", !this.arenaSearch);
   },
 
   formatTxType(txType) {
@@ -626,31 +708,29 @@ const app = {
     return String(txType || "Entry").replace(/_/g, " ");
   },
 
-  renderDetailOptionsHtml(options, totalPool, pickedSide, outcome) {
+  renderCleanOptionsHtml(options, pickedSide, outcome) {
     const opts = options && options.length ? options : [];
     if (!opts.length) return "";
     return `
-      <div>
-        <div class="detail-kv-label" style="margin-bottom:5px">Options &amp; Pool Split (${fmtPts(totalPool || 0)} pts total)</div>
-        <div class="detail-opt-list">
-          ${opts.map(o => {
-            const isPicked = pickedSide && o.label === pickedSide;
-            const isWinner = outcome && o.label === outcome;
-            const multStr = o.multiplier ? `${Number(o.multiplier).toFixed(2)}x` : (o.pool > 0 ? "1.00x" : "—");
-            return `
-              <div class="detail-opt-row ${isWinner ? "is-winner" : isPicked ? "is-picked" : ""}">
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
-                  <strong style="font-size:0.8rem">${esc(o.label)}</strong>
-                  ${isPicked ? `<span class="badge badge-open" style="font-size:0.62rem;padding:1px 6px">Your Pick</span>` : ""}
-                  ${isWinner ? `<span class="badge badge-open" style="font-size:0.62rem;padding:1px 6px">Winner ✓</span>` : ""}
-                </div>
-                <div class="mono" style="font-size:0.74rem;color:var(--ink-muted);white-space:nowrap">
-                  ${fmtPts(o.pool || 0)} pts (${o.pct ?? 0}%) · ${o.backers || 0} · ${multStr}
-                </div>
+      <div class="detail-opt-list">
+        ${opts.map(o => {
+          const isPicked = pickedSide && o.label === pickedSide;
+          const isWinner = outcome && o.label === outcome;
+          const pct = Number.isFinite(Number(o.pct)) ? Number(o.pct) : 0;
+          return `
+            <div class="detail-opt-row ${isWinner ? "is-winner" : isPicked ? "is-picked" : ""}">
+              <div class="detail-opt-fill" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
+                <strong style="font-size:0.8rem">${esc(o.label)}</strong>
+                ${isPicked ? `<span class="detail-tag pick">Your Pick</span>` : ""}
+                ${isWinner ? `<span class="detail-tag win">Winner ✓</span>` : ""}
               </div>
-            `;
-          }).join("")}
-        </div>
+              <div class="mono" style="font-size:0.74rem;color:var(--ink-muted);white-space:nowrap">
+                ${pct}% · ${fmtPts(o.pool || 0)} pts
+              </div>
+            </div>
+          `;
+        }).join("")}
       </div>
     `;
   },
@@ -698,10 +778,10 @@ const app = {
         <button class="menu-item ${this.view === "home" ? "active" : ""}" type="button" data-action="go" data-view="home" role="menuitem"><span>Home</span><span>→</span></button>
         <button class="menu-item ${this.view === "arena" ? "active" : ""}" type="button" data-action="go" data-view="arena" role="menuitem"><span>Arena</span><span>→</span></button>
         <button class="menu-item ${this.view === "matches" ? "active" : ""}" type="button" data-action="go" data-view="matches" role="menuitem"><span>Matches</span><span>→</span></button>
-        <button class="menu-item ${this.view === "standings" ? "active" : ""}" type="button" data-action="go" data-view="standings" role="menuitem"><span>Standings</span><span>→</span></button>
+        <button class="menu-item ${this.view === "leaderboard" ? "active" : ""}" type="button" data-action="go" data-view="leaderboard" role="menuitem"><span>Leaderboard</span><span>→</span></button>
         ${u ? `
+          <button class="menu-item ${this.view === "profile" ? "active" : ""}" type="button" data-action="go" data-view="profile" role="menuitem"><span>Profile</span><span>→</span></button>
           <button class="menu-item ${this.view === "ledger" ? "active" : ""}" type="button" data-action="go" data-view="ledger" role="menuitem"><span>Points Ledger</span><span>→</span></button>
-          <button class="menu-item ${this.view === "profile" ? "active" : ""}" type="button" data-action="go" data-view="profile" role="menuitem"><span>My Slips</span><span>→</span></button>
         ` : ""}
 
         <div class="menu-sep"></div>
@@ -738,7 +818,7 @@ const app = {
     if (this.view === "home") this.renderHome(main);
     else if (this.view === "arena") this.renderArena(main);
     else if (this.view === "matches") this.renderMatches(main);
-    else if (this.view === "standings") this.renderStandings(main);
+    else if (this.view === "leaderboard") this.renderLeaderboard(main);
     else if (this.view === "ledger") this.renderLedger(main);
     else if (this.view === "profile") this.renderProfile(main);
   },
@@ -796,11 +876,11 @@ const app = {
       <section class="welcome-banner">
         <div>
           <h1 class="display" style="margin:0 0 6px;font-size:clamp(1.35rem,3vw,1.9rem);line-height:1.15">
-            ${u ? `${greeting()}, ${esc(u.display_name.split(" ")[0])}.` : "GMC Hingoli Sports — your call."}
+            ${u ? `Welcome, ${esc(u.display_name.split(" ")[0])}.` : "Welcome to GMC Hingoli Sports."}
           </h1>
           <p style="margin:0;color:var(--ink-muted);font-size:0.9rem;max-width:48ch">
             ${u
-              ? `${esc(u.house)} · ${activeSlips.length} active slip${activeSlips.length === 1 ? "" : "s"} · ${liveMatches.length} live match${liveMatches.length === 1 ? "" : "es"} right now.`
+              ? `${activeSlips.length} active slip${activeSlips.length === 1 ? "" : "s"} · ${liveMatches.length} live match${liveMatches.length === 1 ? "" : "es"} right now.`
               : "See what is live right now, browse upcoming schedules, and predict with free points."}
           </p>
         </div>
@@ -847,7 +927,7 @@ const app = {
         <h2 class="display" style="margin:0;font-size:1.18rem">Pick your sport</h2>
         <div style="display:flex;align-items:center;gap:10px">
           <span style="font-size:0.78rem;color:var(--ink-soft)">${openMarkets.length} open polls</span>
-          <button class="btn btn-sm" type="button" data-action="go" data-view="standings">🏆 Standings →</button>
+          <button class="btn btn-sm" type="button" data-action="go" data-view="leaderboard">🏆 Leaderboard →</button>
         </div>
       </div>
 
@@ -934,13 +1014,15 @@ const app = {
       ${settled.length ? `
         <button class="settled-toggle" type="button" aria-expanded="${showSettledList}" data-action="toggle-settled">
           <span>Closed &amp; Settled <span class="mono" style="color:var(--ink-soft);font-weight:600">(${settled.length})</span></span>
-          <span class="mono">${showSettledList ? "▾" : "▸"}</span>
+          <span class="mono settled-chevron">${showSettledList ? "▾" : "▸"}</span>
         </button>
-        ${showSettledList ? `
-          <div class="settled-section grid-2">
-            ${settled.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}
-          </div>
-        ` : ""}
+        <div id="settledSectionHost">
+          ${showSettledList ? `
+            <div class="settled-section grid-2">
+              ${settled.map(m => this.renderMarketCard(m, matchMap[m.match_id])).join("")}
+            </div>
+          ` : ""}
+        </div>
       ` : ""}
     `;
   },
@@ -969,14 +1051,20 @@ const app = {
       ${this.renderSportStrip()}
       ${linkedMatch ? `
         <div class="match-filter-banner">
-          <span>Showing polls for <strong>${esc(linkedMatch.team_a)} vs ${esc(linkedMatch.team_b)}</strong></span>
-          <button class="btn btn-sm" type="button" data-action="clear-match-filter">Show all ${esc(this.sportFilter)} polls</button>
+          <div class="match-filter-info">
+            <span class="match-filter-kicker">Showing polls for</span>
+            <strong class="match-filter-title">${esc(linkedMatch.team_a)} vs ${esc(linkedMatch.team_b)}</strong>
+          </div>
+          <button class="btn btn-sm match-filter-clear" type="button" data-action="clear-match-filter">
+            <span>All ${esc(this.sportFilter)}</span>
+            <span aria-hidden="true">✕</span>
+          </button>
         </div>
       ` : ""}
       <div class="arena-toolbar">
         <div class="arena-search-wrap">
           <input class="input" id="arenaSearchInput" type="search" placeholder="Search questions, teams, options..." value="${esc(this.arenaSearch)}" aria-label="Search polls" />
-          ${this.arenaSearch ? `<button class="arena-search-clear" type="button" data-action="clear-arena-search" aria-label="Clear search">✕</button>` : ""}
+          <button class="arena-search-clear ${this.arenaSearch ? "" : "hidden"}" id="arenaSearchClearBtn" type="button" data-action="clear-arena-search" aria-label="Clear search">✕</button>
         </div>
         <div class="arena-filter-chips">
           ${chips.map(c => `
@@ -1380,12 +1468,61 @@ const app = {
     }
   },
 
+  renderMatchesListHtml() {
+    const bySport = this.state.matches.filter(m => this.sportFilter === "All" || m.sport === this.sportFilter);
+    const matches = bySport.filter(m => this.matchStatusFilter === "ALL" || m.status === this.matchStatusFilter);
+    return matches.length ? `
+      <div class="grid-2">
+        ${matches.map(m => {
+          const polls = this.state.markets.filter(mk => mk.match_id === m.id && mk.status === "OPEN").length;
+          const totalPolls = this.state.markets.filter(mk => mk.match_id === m.id).length;
+          const badgeClass = m.status === "LIVE" ? "badge-live" : m.status === "UPCOMING" ? "badge-locked" : "badge-settled";
+          return `
+            <article class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+                <span class="badge">${esc(m.sport)}</span>
+                <span class="badge ${badgeClass}">${m.status === "LIVE" ? "● LIVE" : esc(m.status)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap">
+                <h3 style="margin:0;font-size:1rem">${esc(m.title)}</h3>
+                ${m.venue ? `<span style="font-size:0.74rem;color:var(--ink-soft)">${esc(m.venue)}</span>` : ""}
+              </div>
+              <div class="scoreboard-teams">
+                <div style="font-weight:700;font-size:0.95rem">${esc(m.team_a)}</div>
+                <div class="badge">VS</div>
+                <div style="text-align:right;font-weight:700;font-size:0.95rem">${esc(m.team_b)}</div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.78rem;color:var(--ink-muted)">
+                <div>
+                  <strong class="mono">${esc(fmtRelativeSchedule(m))}</strong>
+                  ${m.scheduled_at ? ` · <span>${esc(fmtMatchTime(m.scheduled_at))}</span>` : ""}
+                </div>
+                ${totalPolls ? `
+                  <button class="btn btn-sm ${polls ? "btn-yes" : ""}" type="button" data-action="go" data-view="arena" data-sport="${esc(m.sport)}" data-match-id="${esc(m.id)}">
+                    ${polls ? `${polls} Open Poll${polls > 1 ? "s" : ""} →` : "View Polls →"}
+                  </button>
+                ` : ""}
+              </div>
+            </article>
+          `;
+        }).join("")}
+      </div>
+    ` : `<div class="empty-state">No matches found for this filter.</div>`;
+  },
+
+  renderMatchesListOnly() {
+    document.querySelectorAll('[data-action="set-match-status"]').forEach(b => {
+      b.classList.toggle("active", b.dataset.status === this.matchStatusFilter);
+    });
+    const host = document.getElementById("matchesListHost");
+    if (host) host.innerHTML = this.renderMatchesListHtml();
+  },
+
   renderMatches(main) {
     const bySport = this.state.matches.filter(m => this.sportFilter === "All" || m.sport === this.sportFilter);
     const liveCnt = bySport.filter(m => m.status === "LIVE").length;
     const upcCnt = bySport.filter(m => m.status === "UPCOMING").length;
     const pastCnt = bySport.filter(m => m.status === "PAST").length;
-    const matches = bySport.filter(m => this.matchStatusFilter === "ALL" || m.status === this.matchStatusFilter);
     const statusTabs = [
       { id: "ALL", label: `All (${bySport.length})` },
       { id: "LIVE", label: `Live (${liveCnt})` },
@@ -1404,79 +1541,20 @@ const app = {
           <button class="sport-pill ${this.matchStatusFilter === t.id ? "active" : ""}" type="button" data-action="set-match-status" data-status="${t.id}">${t.label}</button>
         `).join("")}
       </div>
-      ${matches.length ? `
-        <div class="grid-2">
-          ${matches.map(m => {
-            const polls = this.state.markets.filter(mk => mk.match_id === m.id && mk.status === "OPEN").length;
-            const totalPolls = this.state.markets.filter(mk => mk.match_id === m.id).length;
-            const badgeClass = m.status === "LIVE" ? "badge-live" : m.status === "UPCOMING" ? "badge-locked" : "badge-settled";
-            return `
-              <article class="card">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
-                  <span class="badge">${esc(m.sport)}</span>
-                  <span class="badge ${badgeClass}">${m.status === "LIVE" ? "● LIVE" : esc(m.status)}</span>
-                </div>
-                <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap">
-                  <h3 style="margin:0;font-size:1rem">${esc(m.title)}</h3>
-                  ${m.venue ? `<span style="font-size:0.74rem;color:var(--ink-soft)">${esc(m.venue)}</span>` : ""}
-                </div>
-                <div class="scoreboard-teams">
-                  <div style="font-weight:700;font-size:0.95rem">${esc(m.team_a)}</div>
-                  <div class="badge">VS</div>
-                  <div style="text-align:right;font-weight:700;font-size:0.95rem">${esc(m.team_b)}</div>
-                </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.78rem;color:var(--ink-muted)">
-                  <div>
-                    <strong class="mono">${esc(fmtRelativeSchedule(m))}</strong>
-                    ${m.scheduled_at ? ` · <span>${esc(fmtMatchTime(m.scheduled_at))}</span>` : ""}
-                  </div>
-                  ${totalPolls ? `
-                    <button class="btn btn-sm ${polls ? "btn-yes" : ""}" type="button" data-action="go" data-view="arena" data-sport="${esc(m.sport)}" data-match-id="${esc(m.id)}">
-                      ${polls ? `${polls} Open Poll${polls > 1 ? "s" : ""} →` : "View Polls →"}
-                    </button>
-                  ` : ""}
-                </div>
-              </article>
-            `;
-          }).join("")}
-        </div>
-      ` : `<div class="empty-state">No matches found for this filter.</div>`}
+      <div id="matchesListHost">${this.renderMatchesListHtml()}</div>
     `;
   },
 
-  renderStandings(main) {
+  renderLeaderboard(main) {
     const leaders = this.state.leaderboard || [];
-    let houses = this.state.house_standings || [];
-    if (!houses.length && leaders.length) {
-      const houseMap = {};
-      for (const u of leaders) {
-        if (!houseMap[u.house]) houseMap[u.house] = { house: u.house, points: 0, count: 0 };
-        houseMap[u.house].points = roundPts(houseMap[u.house].points + u.points);
-        houseMap[u.house].count += 1;
-      }
-      houses = Object.values(houseMap).sort((a, b) => b.points - a.points);
-    }
-    const maxHouse = Math.max(1, ...houses.map(h => Number(h.points || 0)));
     const me = this.state.user;
     const meInTop = me && leaders.some(s => s.id === me.id);
 
     main.innerHTML = `
-      <h1 class="display" style="margin:0 0 14px;font-size:1.4rem">GMC Hingoli Standings</h1>
-      <div class="card" style="margin-bottom:16px">
-        <h3 style="margin:0 0 12px;font-size:1rem">House Cup</h3>
-        ${houses.length ? houses.map((h, i) => `
-          <div style="margin-bottom:10px">
-            <div style="display:flex;justify-content:space-between;font-size:0.84rem;margin-bottom:4px">
-              <span><strong>#${i + 1} ${esc(h.house)}</strong> <span style="color:var(--ink-soft)">(${h.count})</span></span>
-              <span class="mono" style="font-weight:700">${fmtPts(h.points)} pts</span>
-            </div>
-            <div class="pool-bar-track" style="height:8px;background:var(--bg-inset)"><div class="pool-bar-yes" style="width:${Math.max(8, Math.min(100, (Math.max(0, h.points) / maxHouse) * 100))}%"></div></div>
-          </div>
-        `).join("") : `<div style="font-size:0.84rem;color:var(--ink-soft)">No houses ranked yet.</div>`}
-      </div>
+      <h1 class="display" style="margin:0 0 14px;font-size:1.4rem">GMC Hingoli Leaderboard</h1>
 
       ${me && me.role === "student" && !meInTop && this.state.user_rank ? `
-        <div class="card" style="margin-bottom:12px;background:var(--yes-soft);border-color:var(--yes-border);display:flex;justify-content:space-between;align-items:center">
+        <div class="card" style="margin-bottom:12px;background:var(--yes-soft);border-color:var(--yes-border);display:flex;justify-content:space-between;align-items:center;gap:8px">
           <span>Your Rank: <strong class="mono">#${this.state.user_rank}</strong> · ${esc(me.display_name)}</span>
           <strong class="mono" style="color:${me.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(me.points)} pts</strong>
         </div>
@@ -1485,21 +1563,31 @@ const app = {
       <div class="card">
         <div class="table-wrap">
           <table class="data-table">
-            <thead><tr><th>Rank</th><th>Player</th><th>House</th><th>Settled Wins</th><th>Streak</th><th>Points</th></tr></thead>
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Player</th>
+                <th class="col-hide-sm">Wins</th>
+                <th class="col-hide-sm">Streak</th>
+                <th style="text-align:right">Points</th>
+              </tr>
+            </thead>
             <tbody>
               ${leaders.length ? leaders.map((s, idx) => {
                 const settledCnt = s.settled_predictions_count ?? s.predictions_count;
                 return `
                   <tr style="${me && s.id === me.id ? "background:var(--yes-soft)" : ""}">
-                    <td class="mono" style="font-weight:700">${idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`}</td>
-                    <td><strong>${esc(s.display_name)}</strong></td>
-                    <td>${esc(s.house)}</td>
-                    <td class="mono">${s.wins_count}/${settledCnt}</td>
-                    <td class="mono">${s.current_streak} 🔥</td>
-                    <td class="mono" style="font-weight:700;color:${s.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(s.points)}</td>
+                    <td class="mono" style="font-weight:700;width:44px">${idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : `#${idx + 1}`}</td>
+                    <td>
+                      <strong>${esc(s.display_name)}</strong>
+                      <div class="lb-mobile-sub mono">${s.wins_count}/${settledCnt} wins · ${s.current_streak} 🔥</div>
+                    </td>
+                    <td class="mono col-hide-sm">${s.wins_count}/${settledCnt}</td>
+                    <td class="mono col-hide-sm">${s.current_streak} 🔥</td>
+                    <td class="mono" style="text-align:right;font-weight:700;color:${s.points < 0 ? "var(--no)" : "var(--yes)"}">${fmtPts(s.points)}</td>
                   </tr>
                 `;
-              }).join("") : `<tr><td colspan="6" style="text-align:center;color:var(--ink-soft)">No players on the leaderboard yet.</td></tr>`}
+              }).join("") : `<tr><td colspan="5" style="text-align:center;color:var(--ink-soft)">No players on the leaderboard yet.</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -1565,10 +1653,10 @@ const app = {
 
         ${u.points < 0 ? `<div class="alert-box danger">Your balance is temporarily negative after a settlement rollback. Future wins or balance adjustments will restore it.</div>` : ""}
 
-        <div class="detail-kv-grid cols-3" style="padding-top:12px;border-top:1px dashed var(--line)">
+        <div class="detail-stats-strip" style="background:var(--bg-inset);margin-top:4px">
           <div>
-            <span class="detail-kv-label">In Active Slips</span>
-            <strong class="mono">${fmtPts(lockedTotal)} pts</strong> <span style="font-size:0.74rem;color:var(--ink-soft)">(${activeSlips.length})</span>
+            <span class="detail-kv-label">Active Slips</span>
+            <strong class="mono">${fmtPts(lockedTotal)} pts</strong> <span style="font-size:0.72rem;color:var(--ink-soft)">(${activeSlips.length})</span>
           </div>
           <div>
             <span class="detail-kv-label">Total Staked</span>
@@ -1585,6 +1673,108 @@ const app = {
     `;
   },
 
+  renderSlipDetailHtml(s) {
+    const netVal = s.status === "WON" ? s.net_profit : s.status === "LOST" ? -s.stake : 0;
+    const opts = (s.options && s.options.length) ? s.options : [
+      { label: "YES", pool: s.yes_pool || 0, pct: (s.yes_pool + s.no_pool) > 0 ? Math.round((s.yes_pool / (s.yes_pool + s.no_pool)) * 1000) / 10 : 50 },
+      { label: "NO", pool: s.no_pool || 0, pct: (s.yes_pool + s.no_pool) > 0 ? Math.round((s.no_pool / (s.yes_pool + s.no_pool)) * 1000) / 10 : 50 },
+    ];
+    const outcomeLabel = s.status === "LOCKED"
+      ? (s.market_status === "LOCKED" ? "Closed" : "Open")
+      : s.status === "WON"
+        ? `+${fmtPts(s.payout)} pts`
+        : s.status === "REFUNDED"
+          ? `${fmtPts(s.payout)} pts`
+          : `-${fmtPts(s.stake)} pts`;
+
+    return `
+      <div class="detail-drawer-box">
+        ${s.match ? `
+          <div class="detail-header-meta">
+            <span><strong>${esc(s.match.team_a)}</strong> vs <strong>${esc(s.match.team_b)}</strong></span>
+            <span>${esc(s.match.title)}</span>
+          </div>
+        ` : ""}
+
+        <div class="detail-stats-strip">
+          <div>
+            <span class="detail-kv-label">Staked</span>
+            <strong class="mono">${fmtPts(s.stake)} pts</strong>
+          </div>
+          <div>
+            <span class="detail-kv-label">${s.status === "LOCKED" ? "Poll" : "Return"}</span>
+            <strong class="mono" style="color:${netVal > 0 ? "var(--yes)" : netVal < 0 ? "var(--no)" : "inherit"}">${esc(outcomeLabel)}</strong>
+          </div>
+          <div>
+            <span class="detail-kv-label">${s.settled_at ? "Settled" : "Locked"}</span>
+            <span class="mono" style="font-size:0.73rem">${esc(fmtMatchTime(s.settled_at || s.locked_at))}</span>
+          </div>
+        </div>
+
+        ${this.renderCleanOptionsHtml(opts, s.side, s.market_outcome)}
+
+        ${s.settlement_note ? `
+          <div style="font-size:0.75rem;color:var(--ink-muted)">${esc(s.settlement_note)}</div>
+        ` : ""}
+
+        <div class="detail-footer-row">
+          <span>${s.market_outcome ? `Result: <strong>${esc(s.market_outcome)}</strong>` : "Awaiting result"}</span>
+          <button class="btn btn-sm" type="button" data-action="go-poll" data-market-id="${esc(s.market_id)}" data-sport="${esc(s.sport)}">View Poll →</button>
+        </div>
+      </div>
+    `;
+  },
+
+  renderSlipsListHtml() {
+    const slips = this.state.user_predictions.filter(p => {
+      if (this.slipFilter === "LOCKED") return p.status === "LOCKED";
+      if (this.slipFilter === "SETTLED") return p.status !== "LOCKED";
+      return true;
+    });
+    if (!slips.length) {
+      return `<div class="empty-state" style="margin-bottom:18px">No slips here yet.</div>`;
+    }
+    return `
+      <div class="grid-2" style="margin-bottom:18px;align-items:start">
+        ${slips.map(s => {
+          const isOpen = this.expandedSlips.has(s.id);
+          return `
+            <div class="ticket-stub" data-slip-card="${esc(s.id)}">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                <span class="badge">${esc(s.sport)}</span>
+                <span class="badge ${s.status === "WON" ? "badge-open" : s.status === "LOST" ? "badge-live" : "badge-locked"}">${esc(s.status)}</span>
+              </div>
+              <div style="font-weight:700;font-size:0.93rem">${esc(s.question)}</div>
+              <div class="ticket-divider"></div>
+              <div style="display:flex;justify-content:space-between;font-size:0.82rem;gap:8px">
+                <span>${esc(s.side)} · <strong class="mono">${fmtPts(s.stake)} pts</strong></span>
+                <strong class="mono" style="color:${s.status === "WON" ? "var(--yes)" : s.status === "LOST" ? "var(--no)" : "inherit"}">${s.status === "WON" ? `+${fmtPts(s.payout)} pts` : s.status === "REFUNDED" ? "1.0x Refund" : s.status}</strong>
+              </div>
+
+              <button class="ticket-toggle-btn" type="button" aria-expanded="${isOpen}" data-action="toggle-slip" data-slip-id="${esc(s.id)}">
+                <span>${isOpen ? "Hide details" : "Details"}</span>
+                <span class="mono">${isOpen ? "▾" : "▸"}</span>
+              </button>
+
+              <div class="slip-detail-host">
+                ${isOpen ? this.renderSlipDetailHtml(s) : ""}
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+  },
+
+  renderSlipsListOnly() {
+    document.querySelectorAll('[data-action="set-slip-filter"]').forEach(b => {
+      const active = b.dataset.filter === this.slipFilter;
+      b.classList.toggle("btn-primary", active);
+    });
+    const host = document.getElementById("slipsListHost");
+    if (host) host.innerHTML = this.renderSlipsListHtml();
+  },
+
   renderProfile(main) {
     const u = this.state.user;
     if (!u) {
@@ -1598,11 +1788,6 @@ const app = {
       return;
     }
 
-    const slips = this.state.user_predictions.filter(p => {
-      if (this.slipFilter === "LOCKED") return p.status === "LOCKED";
-      if (this.slipFilter === "SETTLED") return p.status !== "LOCKED";
-      return true;
-    });
     const settledCnt = u.settled_predictions_count ?? u.predictions_count;
 
     main.innerHTML = `
@@ -1610,7 +1795,7 @@ const app = {
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
           <div>
             <h1 class="display" style="margin:0;font-size:1.38rem">${esc(u.display_name)}</h1>
-            <div style="font-size:0.82rem;color:var(--ink-muted)">@${esc(u.handle)} · ${esc(u.house)} · ${u.wins_count}/${settledCnt} settled wins</div>
+            <div style="font-size:0.82rem;color:var(--ink-muted)">@${esc(u.handle)} · ${u.wins_count}/${settledCnt} settled wins</div>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <div style="display:inline-flex;align-items:center;gap:6px">
@@ -1621,116 +1806,85 @@ const app = {
           </div>
         </div>
         ${u.points < 0 ? `<div class="alert-box danger">Your balance is temporarily negative after a settlement rollback. Future wins or manual adjustments will restore it.</div>` : ""}
-        <form data-form="profile" class="grid-3" style="align-items:end">
+        <form data-form="profile" class="profile-form">
           <div>
             <label class="form-label" for="profSport">Favorite Sport</label>
             <select class="select" id="profSport">${SPORTS.map(s => `<option ${s === u.favorite_sport ? "selected" : ""}>${esc(s)}</option>`).join("")}</select>
-          </div>
-          <div>
-            <label class="form-label" for="profHouse">House / Dept</label>
-            <input class="input" id="profHouse" maxlength="60" value="${esc(u.house)}" />
           </div>
           <button class="btn btn-primary" type="submit">Save Profile</button>
         </form>
       </div>
 
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
         <h2 class="display" style="margin:0;font-size:1.18rem">My Slips</h2>
         <div style="display:flex;gap:6px">
           ${["ALL", "LOCKED", "SETTLED"].map(f => `<button class="btn btn-sm ${this.slipFilter === f ? "btn-primary" : ""}" type="button" data-action="set-slip-filter" data-filter="${f}">${f}</button>`).join("")}
         </div>
       </div>
 
-      ${slips.length ? `
-        <div class="grid-2" style="margin-bottom:18px;align-items:start">
-          ${slips.map(s => {
-            const isOpen = this.expandedSlips.has(s.id);
-            const netVal = s.status === "WON" ? s.net_profit : s.status === "LOST" ? -s.stake : 0;
-            const opts = (s.options && s.options.length) ? s.options : [
-              { label: "YES", pool: s.yes_pool || 0, pct: (s.yes_pool + s.no_pool) > 0 ? Math.round((s.yes_pool / (s.yes_pool + s.no_pool)) * 1000) / 10 : 50, backers: 0 },
-              { label: "NO", pool: s.no_pool || 0, pct: (s.yes_pool + s.no_pool) > 0 ? Math.round((s.no_pool / (s.yes_pool + s.no_pool)) * 1000) / 10 : 50, backers: 0 },
-            ];
-            return `
-              <div class="ticket-stub">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                  <span class="badge">${esc(s.sport)}</span>
-                  <span class="badge ${s.status === "WON" ? "badge-open" : s.status === "LOST" ? "badge-live" : "badge-locked"}">${esc(s.status)}</span>
-                </div>
-                <div style="font-weight:700;font-size:0.93rem">${esc(s.question)}</div>
-                <div class="ticket-divider"></div>
-                <div style="display:flex;justify-content:space-between;font-size:0.82rem;gap:8px">
-                  <span>${esc(s.side)} · <strong class="mono">${fmtPts(s.stake)} pts</strong></span>
-                  <strong class="mono">${s.status === "WON" ? `+${fmtPts(s.payout)} pts` : s.status === "REFUNDED" ? "1.0x Refund" : s.status}</strong>
-                </div>
-
-                <button class="ticket-toggle-btn" type="button" aria-expanded="${isOpen}" data-action="toggle-slip" data-slip-id="${esc(s.id)}">
-                  <span>${isOpen ? "Hide details" : "Show details"}</span>
-                  <span class="mono">${isOpen ? "▾" : "▸"}</span>
-                </button>
-
-                ${isOpen ? `
-                  <div class="detail-drawer-box">
-                    ${s.match ? `
-                      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-bottom:6px;border-bottom:1px dashed var(--line)">
-                        <span><strong>${esc(s.match.team_a)}</strong> vs <strong>${esc(s.match.team_b)}</strong> · ${esc(s.match.title)}</span>
-                        <span class="badge ${s.match.status === "LIVE" ? "badge-live" : ""}">${esc(s.match.status)}</span>
-                      </div>
-                    ` : ""}
-                    ${s.context_note ? `<div style="color:var(--ink-muted)"><strong>Rule:</strong> ${esc(s.context_note)}</div>` : ""}
-
-                    ${this.renderDetailOptionsHtml(opts, s.total_pool ?? (s.yes_pool + s.no_pool), s.side, s.market_outcome)}
-
-                    <div class="detail-kv-grid cols-3">
-                      <div>
-                        <span class="detail-kv-label">Your Pick</span>
-                        <strong>${esc(s.side)}</strong>
-                      </div>
-                      <div>
-                        <span class="detail-kv-label">Stake Locked</span>
-                        <strong class="mono">${fmtPts(s.stake)} pts</strong>
-                      </div>
-                      <div>
-                        <span class="detail-kv-label">${s.status === "LOCKED" ? "Poll Status" : "Payout / Net"}</span>
-                        <strong class="mono" style="color:${netVal > 0 ? "var(--yes)" : netVal < 0 ? "var(--no)" : "inherit"}">
-                          ${s.status === "LOCKED"
-                            ? esc(s.market_status || "OPEN")
-                            : `${fmtPts(s.payout)} pts (${netVal >= 0 ? "+" : ""}${fmtPts(netVal)})`}
-                        </strong>
-                      </div>
-                      <div>
-                        <span class="detail-kv-label">Locked At</span>
-                        <span class="mono">${esc(fmtMatchTime(s.locked_at))}</span>
-                      </div>
-                      ${s.settled_at ? `
-                        <div>
-                          <span class="detail-kv-label">Settled At</span>
-                          <span class="mono">${esc(fmtMatchTime(s.settled_at))}</span>
-                        </div>
-                      ` : ""}
-                      <div>
-                        <span class="detail-kv-label">Slip ID</span>
-                        <span class="mono" style="font-size:0.72rem">${esc(s.id)}</span>
-                      </div>
-                    </div>
-
-                    ${s.settlement_note ? `
-                      <div style="color:var(--ink-muted);background:var(--bg-elevated);padding:7px 9px;border-radius:8px;border:1px solid var(--line)">
-                        <strong>Settlement Log:</strong> ${esc(s.settlement_note)}
-                      </div>
-                    ` : ""}
-
-                    <div style="display:flex;justify-content:flex-end">
-                      <button class="btn btn-sm" type="button" data-action="go-poll" data-market-id="${esc(s.market_id)}" data-sport="${esc(s.sport)}">Open Poll in Arena →</button>
-                    </div>
-                  </div>
-                ` : ""}
-              </div>
-            `;
-          }).join("")}
-        </div>
-      ` : `<div class="empty-state" style="margin-bottom:18px">No slips here yet.</div>`}
+      <div id="slipsListHost">${this.renderSlipsListHtml()}</div>
 
       ${this.renderPointsHistoryCard()}
+    `;
+  },
+
+  renderLedgerDetailHtml(l) {
+    const balBefore = l.balance_before !== undefined ? l.balance_before : roundPts(Number(l.balance_after) - Number(l.amount));
+    if (!l.market) {
+      return `
+        <div class="ledger-details">
+          <div class="detail-drawer-box" style="margin-top:2px">
+            ${l.note ? `<div style="color:var(--ink)">${esc(l.note)}</div>` : ""}
+            <div class="detail-kv-grid">
+              <div>
+                <span class="detail-kv-label">Balance</span>
+                <span class="mono">${fmtPts(balBefore)} → <strong>${fmtPts(l.balance_after)} pts</strong></span>
+              </div>
+              <div>
+                <span class="detail-kv-label">Time</span>
+                <span class="mono" style="font-size:0.74rem">${esc(fmtMatchTime(l.created_at))}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const m = l.market;
+    return `
+      <div class="ledger-details">
+        <div class="detail-drawer-box" style="margin-top:2px">
+          <div>
+            <div class="detail-header-meta" style="margin-bottom:4px">
+              <span>${esc(m.sport)}${l.match ? ` · ${esc(l.match.team_a)} vs ${esc(l.match.team_b)}` : ""}</span>
+              <span class="badge ${m.status === "OPEN" ? "badge-open" : m.status === "LOCKED" ? "badge-locked" : "badge-settled"}">${esc(m.status === "VOIDED" ? "CANCELLED" : m.status)}</span>
+            </div>
+            <strong style="font-size:0.88rem;line-height:1.35;display:block">${esc(m.question)}</strong>
+          </div>
+
+          ${this.renderCleanOptionsHtml(m.options, l.prediction?.side, m.outcome)}
+
+          <div class="detail-stats-strip">
+            <div>
+              <span class="detail-kv-label">${l.prediction ? "Your Pick" : "Change"}</span>
+              <strong>${l.prediction ? esc(l.prediction.side) : `${l.amount >= 0 ? "+" : ""}${fmtPts(l.amount)}`}</strong>
+            </div>
+            <div>
+              <span class="detail-kv-label">${l.prediction ? "Stake" : "Result"}</span>
+              <strong class="mono">${l.prediction ? `${fmtPts(l.prediction.stake)} pts` : esc(m.outcome || "—")}</strong>
+            </div>
+            <div>
+              <span class="detail-kv-label">Balance</span>
+              <strong class="mono">${fmtPts(balBefore)} → ${fmtPts(l.balance_after)}</strong>
+            </div>
+          </div>
+
+          <div class="detail-footer-row">
+            <span class="mono">${esc(fmtMatchTime(l.created_at))}</span>
+            <button class="btn btn-sm" type="button" data-action="go-poll" data-market-id="${esc(m.id)}" data-sport="${esc(m.sport)}">View Poll →</button>
+          </div>
+        </div>
+      </div>
     `;
   },
 
@@ -1739,23 +1893,22 @@ const app = {
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;gap:8px;flex-wrap:wrap">
           <h3 style="margin:0;font-size:0.98rem">Points History</h3>
-          <span style="font-size:0.74rem;color:var(--ink-soft)">Tap any entry for full details</span>
+          <span style="font-size:0.74rem;color:var(--ink-soft)">Tap any entry for details</span>
         </div>
         ${this.state.user_ledger.length ? `
           <div class="ledger-list">
             <div class="ledger-row-head">
               <span>Type</span>
-              <span>Note</span>
+              <span>Summary</span>
               <span style="text-align:right">Delta</span>
               <span style="text-align:right">Balance</span>
               <span></span>
             </div>
             ${this.state.user_ledger.map(l => {
               const isOpen = this.expandedLedger.has(l.id);
-              const balBefore = l.balance_before !== undefined ? l.balance_before : roundPts(Number(l.balance_after) - Number(l.amount));
-              const summaryText = l.market ? `${l.market.question} — ${l.note}` : l.note;
+              const summaryText = l.market ? l.market.question : l.note;
               return `
-                <div class="ledger-row">
+                <div class="ledger-row" data-ledger-row="${esc(l.id)}">
                   <button class="ledger-row-btn" type="button" aria-expanded="${isOpen}" data-action="toggle-ledger" data-ledger-id="${esc(l.id)}">
                     <div><span class="badge">${esc(this.formatTxType(l.tx_type))}</span></div>
                     <div class="ledger-col-note" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
@@ -1765,69 +1918,12 @@ const app = {
                       ${l.amount >= 0 ? "+" : ""}${fmtPts(l.amount)}
                     </div>
                     <div class="mono ledger-col-bal" style="text-align:right">${fmtPts(l.balance_after)}</div>
-                    <div class="mono" style="text-align:right;color:var(--ink-soft)">${isOpen ? "▾" : "▸"}</div>
+                    <div class="mono ledger-chevron" style="text-align:right;color:var(--ink-soft)">${isOpen ? "▾" : "▸"}</div>
                   </button>
 
-                  ${isOpen ? `
-                    <div class="ledger-details">
-                      <div class="detail-drawer-box" style="margin-top:2px">
-                        ${l.market ? `
-                          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                              <span class="badge">${esc(l.market.sport)}</span>
-                              <span class="badge ${l.market.status === "OPEN" ? "badge-open" : l.market.status === "LOCKED" ? "badge-locked" : "badge-settled"}">
-                                ${esc(l.market.status)}${l.market.outcome ? ` · ${esc(l.market.outcome)}` : ""}
-                              </span>
-                            </div>
-                            <button class="btn btn-sm" type="button" data-action="go-poll" data-market-id="${esc(l.market.id)}" data-sport="${esc(l.market.sport)}">View Poll →</button>
-                          </div>
-                          <div>
-                            <div class="detail-kv-label">Question</div>
-                            <strong style="font-size:0.88rem">${esc(l.market.question)}</strong>
-                          </div>
-                          ${l.match ? `
-                            <div style="color:var(--ink-muted)">
-                              <strong>Match:</strong> ${esc(l.match.team_a)} vs ${esc(l.match.team_b)} (${esc(l.match.title)}${l.match.venue ? ` · ${esc(l.match.venue)}` : ""})
-                            </div>
-                          ` : ""}
-                          ${l.market.context_note ? `<div style="color:var(--ink-muted)"><strong>Rule:</strong> ${esc(l.market.context_note)}</div>` : ""}
-                          ${this.renderDetailOptionsHtml(l.market.options, l.market.total_pool, l.prediction?.side, l.market.outcome)}
-                          ${l.prediction ? `
-                            <div class="detail-kv-grid cols-3">
-                              <div><span class="detail-kv-label">Your Pick</span><strong>${esc(l.prediction.side)}</strong></div>
-                              <div><span class="detail-kv-label">Stake</span><strong class="mono">${fmtPts(l.prediction.stake)} pts</strong></div>
-                              <div><span class="detail-kv-label">Slip Status</span><strong class="mono">${esc(l.prediction.status)}</strong></div>
-                            </div>
-                          ` : ""}
-                          ${l.market.settlement_note ? `
-                            <div style="color:var(--ink-muted);background:var(--bg-elevated);padding:7px 9px;border-radius:8px;border:1px solid var(--line)">
-                              <strong>Settlement Note:</strong> ${esc(l.market.settlement_note)}
-                            </div>
-                          ` : ""}
-                        ` : ""}
-
-                        <div class="detail-kv-grid cols-3">
-                          <div>
-                            <span class="detail-kv-label">Balance Change</span>
-                            <span class="mono">${fmtPts(balBefore)} → <strong>${fmtPts(l.balance_after)} pts</strong></span>
-                          </div>
-                          <div>
-                            <span class="detail-kv-label">Time</span>
-                            <span class="mono">${esc(fmtMatchTime(l.created_at))}</span>
-                          </div>
-                          <div>
-                            <span class="detail-kv-label">Log ID</span>
-                            <span class="mono" style="font-size:0.72rem">${esc(l.id)}</span>
-                          </div>
-                        </div>
-
-                        <div style="color:var(--ink-muted)">
-                          <span class="detail-kv-label">Log Note</span>
-                          <span>${esc(l.note)}</span>
-                        </div>
-                      </div>
-                    </div>
-                  ` : ""}
+                  <div class="ledger-detail-host">
+                    ${isOpen ? this.renderLedgerDetailHtml(l) : ""}
+                  </div>
                 </div>
               `;
             }).join("")}
@@ -1841,7 +1937,6 @@ const app = {
     try {
       await this.api("PATCH", "/api/me/preferences", {
         favorite_sport: document.getElementById("profSport").value,
-        house: document.getElementById("profHouse").value,
       });
       if (document.activeElement) document.activeElement.blur();
       this.toast("Profile saved.", "success");

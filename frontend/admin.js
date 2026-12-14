@@ -148,7 +148,22 @@ const admin = {
       else if (action === "new-match") this.openNewMatchModal();
       else if (action === "toggle-settled") {
         this.showSettled = !this.showSettled;
-        this.render();
+        const btn = document.querySelector('[data-action="toggle-settled"]');
+        const host = document.getElementById("adminSettledHost");
+        if (btn && host) {
+          btn.setAttribute("aria-expanded", this.showSettled ? "true" : "false");
+          const chev = btn.querySelector(".settled-chevron");
+          if (chev) chev.textContent = this.showSettled ? "▾" : "▸";
+          if (this.showSettled) {
+            host.classList.remove("hidden");
+            host.classList.add("drawer-animate");
+          } else {
+            host.classList.add("hidden");
+            host.classList.remove("drawer-animate");
+          }
+        } else {
+          this.render();
+        }
       } else if (action === "toggle-menu") {
         this.toggleCardMenu(el.dataset.marketId, ev);
       } else if (action === "edit-market") {
@@ -631,9 +646,9 @@ const admin = {
     const settledBlock = settledCount ? `
       <button class="settled-toggle" type="button" aria-expanded="${this.showSettled}" data-action="toggle-settled">
         <span>Settled <span class="mono" style="color:var(--ink-soft);font-weight:600">(${settledCount})</span></span>
-        <span class="mono">${this.showSettled ? "▾" : "▸"}</span>
+        <span class="mono settled-chevron">${this.showSettled ? "▾" : "▸"}</span>
       </button>
-      ${this.showSettled ? `<div class="settled-section">${settledHtml}</div>` : ""}
+      <div id="adminSettledHost" class="settled-section ${this.showSettled ? "" : "hidden"}">${settledHtml}</div>
     ` : "";
 
     el.innerHTML = (activeHtml || `<div class="empty-state">No active markets. Tap <strong>+ New</strong> to create one.</div>`) + settledBlock;

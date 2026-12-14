@@ -821,13 +821,24 @@ class CampusArenaFastApiTests(unittest.TestCase):
                 self.assertNotIn(removed_key, m)
             self.assertIn(m["status"], ("UPCOMING", "LIVE", "PAST"))
 
-        # 2. Frontend has no live score UI, no copy link buttons, popup menu, arena chips, coin icon + WhatsApp add points
+        # 2. Frontend UI checks: no live score UI, no adityalabs.online, Leaderboard naming, no House on profile, dedicated Profile menu, surgical toggles
+        index_html = self.client.get("/").text
         app_js = self.client.get("/static/app.js").text
         admin_js = self.client.get("/static/admin.js").text
+        self.assertNotIn("adityalabs.online", index_html)
+        self.assertIn("Leaderboard", index_html)
+        self.assertNotIn("Standings", index_html)
         self.assertNotIn("renderScores", app_js)
         self.assertNotIn("Backed by Me", app_js)
         self.assertNotIn("sharePoll", app_js)
         self.assertNotIn("share-poll", app_js)
+        self.assertNotIn("profHouse", app_js)
+        self.assertNotIn("Tonight", app_js)
+        self.assertIn("<span>Profile</span>", app_js)
+        self.assertIn("renderLeaderboard", app_js)
+        self.assertIn("toggleSettledInPlace", app_js)
+        self.assertIn("slip-detail-host", app_js)
+        self.assertIn("ledger-detail-host", app_js)
         self.assertIn("menu-dropdown", app_js)
         self.assertIn('label: "Closed"', app_js)
         self.assertIn('label: "Cancelled"', app_js)
@@ -1005,7 +1016,9 @@ class CampusArenaFastApiTests(unittest.TestCase):
         app_js = self.client.get("/static/app.js").text
         self.assertIn("toggle-slip", app_js)
         self.assertIn("toggle-ledger", app_js)
-        self.assertIn("renderDetailOptionsHtml", app_js)
+        self.assertIn("renderCleanOptionsHtml", app_js)
+        self.assertIn("renderSlipDetailHtml", app_js)
+        self.assertIn("renderLedgerDetailHtml", app_js)
 
 
 if __name__ == "__main__":
