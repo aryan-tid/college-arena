@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -78,26 +79,14 @@ class PredictionBody(BaseModel):
     stake: float = Field(gt=0, le=1_000_000)
 
 
-class PlayerStatItem(BaseModel):
-    player: str = Field(min_length=1, max_length=60)
-    team: str = Field(default="", max_length=60)
-    stat: str = Field(default="", max_length=60)
-    note: str = Field(default="", max_length=120)
-
-
 class MatchCreateBody(BaseModel):
     sport: str = Field(min_length=1, max_length=32)
     title: str = Field(min_length=1, max_length=120)
     team_a: str = Field(min_length=1, max_length=60)
     team_b: str = Field(min_length=1, max_length=60)
-    score_a: str = Field(default="0", max_length=32)
-    score_b: str = Field(default="0", max_length=32)
     status: str = Field(default="UPCOMING", max_length=20)
-    period_info: str = Field(default="", max_length=80)
     venue: str = Field(default="", max_length=80)
-    start_time: str = Field(default="", max_length=40)
-    commentary: str = Field(default="", max_length=400)
-    player_stats: list[PlayerStatItem] = Field(default_factory=list, max_length=30)
+    scheduled_at: str = Field(default="", max_length=64)
 
 
 class MatchUpdateBody(BaseModel):
@@ -105,14 +94,9 @@ class MatchUpdateBody(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     team_a: str | None = Field(default=None, max_length=60)
     team_b: str | None = Field(default=None, max_length=60)
-    score_a: str | None = Field(default=None, max_length=32)
-    score_b: str | None = Field(default=None, max_length=32)
     status: str | None = Field(default=None, max_length=20)
-    period_info: str | None = Field(default=None, max_length=80)
     venue: str | None = Field(default=None, max_length=80)
-    start_time: str | None = Field(default=None, max_length=40)
-    commentary: str | None = Field(default=None, max_length=400)
-    player_stats: list[PlayerStatItem] | None = Field(default=None, max_length=30)
+    scheduled_at: str | None = Field(default=None, max_length=64)
 
 
 class MarketCreateBody(BaseModel):
@@ -182,11 +166,34 @@ def create_app(
     sse_ip_counts: dict[str, int] = {}
     sse_total = 0
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async def _schedule_sync_loop():
+            while True:
+                try:
+                    await asyncio.sleep(10)
+                    store.sync_due_matches()
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    logger.exception("Error in match schedule sync loop")
+
+        task = asyncio.create_task(_schedule_sync_loop())
+        try:
+            yield
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
     app = FastAPI(
-        title="CampusArena API",
+        title="GMC Hingoli Sports API",
         version="2.0.0",
         docs_url="/api/docs" if cfg.expose_docs else None,
         redoc_url=None,
+        lifespan=lifespan,
     )
     app.state.settings = cfg
     app.state.store = store
@@ -271,7 +278,7 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "service": "CampusArena", "time": utc_now()}
+        return {"status": "ok", "service": "GMC Hingoli Sports", "time": utc_now()}
 
     @app.get("/api/public-config")
     def public_config() -> dict[str, Any]:
@@ -434,6 +441,15 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return {"match": store.update_match(auth[0], match_id, body.model_dump(exclude_none=True))}
+        except Exception as exc:
+            _raise_http(exc)
+
+    @app.post("/api/admin/matches/{match_id}/end")
+    def admin_end_match(
+        match_id: str, auth: tuple[str, str] = Depends(require_operator)
+    ) -> dict[str, Any]:
+        try:
+            return {"match": store.end_match(auth[0], match_id)}
         except Exception as exc:
             _raise_http(exc)
 

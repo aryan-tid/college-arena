@@ -125,7 +125,13 @@ class CampusArenaFastApiTests(unittest.TestCase):
 
         r_admin = self.client.get("/admin")
         self.assertEqual(r_admin.status_code, 200)
-        self.assertIn("CampusArena Control", r_admin.text)
+        self.assertIn("GMC Hingoli Sports Control", r_admin.text)
+        self.assertIn("GMC Hingoli Sports", r_home.text)
+        self.assertNotIn("CampusArena", r_home.text)
+        self.assertNotIn("CampusArena", r_admin.text)
+
+        health = self.client.get("/api/health").json()
+        self.assertEqual(health["service"], "GMC Hingoli Sports")
 
         cfg = self.client.get("/api/public-config").json()
         self.assertTrue(cfg["firebase_enabled"])
@@ -800,6 +806,143 @@ class CampusArenaFastApiTests(unittest.TestCase):
         with patch("backend.firebase_auth.google_id_token.verify_firebase_token", side_effect=google_exceptions.TransportError("network down")):
             with self.assertRaises(RuntimeError):
                 verifier.verify("fake.jwt.token")
+
+    def test_match_scheduling_auto_live_manual_end_and_no_live_scores(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        op = self._admin_login()
+        op_h = {"Authorization": f"Bearer {op['token']}"}
+
+        # 1. Public state matches have no score/commentary/player_stats fields
+        st = self.client.get("/api/state").json()
+        self.assertTrue(len(st["matches"]) > 0)
+        for m in st["matches"]:
+            for removed_key in ("score_a", "score_b", "period_info", "commentary", "player_stats"):
+                self.assertNotIn(removed_key, m)
+            self.assertIn(m["status"], ("UPCOMING", "LIVE", "PAST"))
+
+        # 2. Frontend has no live score UI and uses improved wording + payout hero
+        app_js = self.client.get("/static/app.js").text
+        admin_js = self.client.get("/static/admin.js").text
+        self.assertNotIn("renderScores", app_js)
+        self.assertNotIn("Backed by Me", app_js)
+        self.assertIn("My Picks", app_js)
+        self.assertIn("1-Sided", app_js)
+        self.assertIn("payout-hero", app_js)
+        self.assertIn("Live Sports", app_js)
+        self.assertNotIn("stepMatchScore", admin_js)
+        self.assertNotIn("Quick Score", admin_js)
+        self.assertIn("End Match", admin_js)
+
+        # 3. Schedule a future match -> stays UPCOMING
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        future_iso = (now + timedelta(hours=2)).isoformat()
+        res_future = self.client.post(
+            "/api/admin/matches",
+            json={
+                "sport": "Cricket",
+                "title": "GMC Finals",
+                "team_a": "Batch 2023",
+                "team_b": "Batch 2024",
+                "venue": "GMC Main Ground",
+                "scheduled_at": future_iso,
+            },
+            headers=op_h,
+        )
+        self.assertEqual(res_future.status_code, 201)
+        m_future = res_future.json()["match"]
+        self.assertEqual(m_future["status"], "UPCOMING")
+
+        # 4. Schedule a match whose start time already passed -> auto-LIVE immediately
+        past_start_iso = (now - timedelta(hours=3)).isoformat()
+        res_due = self.client.post(
+            "/api/admin/matches",
+            json={
+                "sport": "Football",
+                "title": "Evening Friendly",
+                "team_a": "Interns XI",
+                "team_b": "Residents FC",
+                "venue": "Turf Ground",
+                "scheduled_at": past_start_iso,
+            },
+            headers=op_h,
+        )
+        self.assertEqual(res_due.status_code, 201)
+        m_due = res_due.json()["match"]
+        self.assertEqual(m_due["status"], "LIVE")
+
+        # 5. Simulate scheduled time arriving for m_future via DB update + sync_due_matches -> transitions to LIVE
+        store = self.app.state.store
+        with store.db_lock:
+            conn = store._connect()
+            try:
+                conn.execute(
+                    "UPDATE matches SET scheduled_at = ? WHERE id = ?",
+                    ((now - timedelta(hours=5)).isoformat(), m_future["id"]),
+                )
+            finally:
+                conn.close()
+
+        due_ids = store.sync_due_matches()
+        self.assertIn(m_future["id"], due_ids)
+
+        # Even 5 hours after start, match does NOT auto-end; remains LIVE until operator manually ends it
+        st_after = self.client.get("/api/state").json()
+        m_future_after = next(x for x in st_after["matches"] if x["id"] == m_future["id"])
+        self.assertEqual(m_future_after["status"], "LIVE")
+        self.assertEqual(m_future_after["ended_at"], "")
+
+        # 6. Operator manually ends match -> moves to PAST with ended_at
+        res_end = self.client.post(f"/api/admin/matches/{m_future['id']}/end", headers=op_h)
+        self.assertEqual(res_end.status_code, 200)
+        ended_match = res_end.json()["match"]
+        self.assertEqual(ended_match["status"], "PAST")
+        self.assertNotEqual(ended_match["ended_at"], "")
+
+    def test_legacy_matches_schema_migration(self) -> None:
+        import sqlite3
+        from backend.store import CampusArenaStore
+
+        tmp_mig = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp_mig.close()
+        try:
+            conn = sqlite3.connect(tmp_mig.name)
+            conn.executescript(
+                """
+                CREATE TABLE matches (
+                    id TEXT PRIMARY KEY,
+                    sport TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    team_a TEXT NOT NULL,
+                    team_b TEXT NOT NULL,
+                    score_a TEXT NOT NULL DEFAULT '0',
+                    score_b TEXT NOT NULL DEFAULT '0',
+                    status TEXT NOT NULL DEFAULT 'UPCOMING',
+                    period_info TEXT NOT NULL DEFAULT '',
+                    venue TEXT NOT NULL DEFAULT '',
+                    start_time TEXT NOT NULL DEFAULT '',
+                    commentary TEXT NOT NULL DEFAULT '',
+                    player_stats_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO matches (id, sport, title, team_a, team_b, score_a, score_b, status, venue, updated_at)
+                VALUES ('m_old_1', 'Cricket', 'Final', 'A', 'B', '120/2', '90/4', 'COMPLETED', 'Oval', '2026-01-01T10:00:00+00:00');
+                INSERT INTO matches (id, sport, title, team_a, team_b, score_a, score_b, status, venue, updated_at)
+                VALUES ('m_old_2', 'Football', 'Semi', 'C', 'D', '1', '1', 'BREAK', 'Turf', '2026-01-01T11:00:00+00:00');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = CampusArenaStore(make_test_settings(tmp_mig.name), db_path=tmp_mig.name, seed_demo=False)
+            snap = store.get_state_snapshot()
+            by_id = {m["id"]: m for m in snap["matches"]}
+            self.assertEqual(by_id["m_old_1"]["status"], "PAST")
+            self.assertEqual(by_id["m_old_2"]["status"], "LIVE")
+            self.assertNotIn("score_a", by_id["m_old_1"])
+        finally:
+            if os.path.exists(tmp_mig.name):
+                os.unlink(tmp_mig.name)
 
 
 if __name__ == "__main__":

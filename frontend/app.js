@@ -1,4 +1,4 @@
-/* CampusArena Public WebUI — Mobile-first FastAPI + Firebase Google Auth */
+/* GMC Hingoli Sports Public WebUI — Mobile-first FastAPI + Firebase Google Auth */
 
 const SPORTS = [
   "Cricket", "Football", "Badminton", "Carrom",
@@ -44,7 +44,45 @@ function fmtTimeAgo(iso) {
   if (diff < 60) return `${diff}s ago`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return new Date(iso).toLocaleDateString();
+  return new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+}
+
+function fmtMatchTime(iso) {
+  if (!iso) return "Schedule TBD";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString("en-IN", {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+function fmtRelativeSchedule(m) {
+  if (!m) return "";
+  if (m.status === "PAST") {
+    return m.ended_at ? `Ended ${fmtTimeAgo(m.ended_at)}` : "Match ended";
+  }
+  if (m.status === "LIVE") {
+    return m.scheduled_at ? `Started ${fmtTimeAgo(m.scheduled_at)}` : "Live now";
+  }
+  if (m.scheduled_at) {
+    const ms = new Date(m.scheduled_at).getTime();
+    if (!Number.isNaN(ms)) {
+      const diffSec = Math.floor((ms - Date.now()) / 1000);
+      if (diffSec <= 0) return "Starting now";
+      if (diffSec < 3600) return `Starts in ${Math.max(1, Math.ceil(diffSec / 60))}m`;
+      if (diffSec < 86400) {
+        const hrs = Math.floor(diffSec / 3600);
+        const mins = Math.floor((diffSec % 3600) / 60);
+        return mins > 0 ? `Starts in ${hrs}h ${mins}m` : `Starts in ${hrs}h`;
+      }
+      return fmtMatchTime(m.scheduled_at);
+    }
+  }
+  return "Upcoming";
 }
 
 function greeting() {
@@ -62,15 +100,14 @@ const app = {
   fbInitPromise: null,
   state: { matches: [], markets: [], leaderboard: [], house_standings: [], user: null, user_rank: null, user_predictions: [], user_ledger: [] },
   view: "home",
-  homeIntent: "arena",
   sportFilter: "All",
+  matchStatusFilter: "ALL",
   matchFilter: "",
   arenaSearch: "",
   arenaChip: "ALL",
   highlightPollId: "",
   slipFilter: "ALL",
   showSettled: false,
-  expandedStats: new Set(),
   openSlip: null,
   isSubmittingSlip: false,
   lastBalance: null,
@@ -106,6 +143,19 @@ const app = {
 
     await Promise.all([cfgTask, this.refresh()]);
     this.scrollToHighlightedPoll();
+    setInterval(() => this.checkDueScheduleTick(), 15000);
+  },
+
+  checkDueScheduleTick() {
+    const nowMs = Date.now();
+    const hasDueUpcoming = (this.state.matches || []).some(m => {
+      if (m.status !== "UPCOMING" || !m.scheduled_at) return false;
+      const ms = new Date(m.scheduled_at).getTime();
+      return Number.isFinite(ms) && ms <= nowMs;
+    });
+    if (hasDueUpcoming) {
+      this.refresh();
+    }
   },
 
   bindGlobalEvents() {
@@ -173,11 +223,9 @@ const app = {
         this.signInWithGoogle();
       } else if (action === "signout") {
         this.signOut();
-      } else if (action === "set-home-intent") {
-        this.homeIntent = el.dataset.intent || "arena";
+      } else if (action === "set-match-status") {
+        this.matchStatusFilter = el.dataset.status || "ALL";
         this.render();
-      } else if (action === "open-sport-home") {
-        this.openSportFromHome(el.dataset.sport || "All");
       } else if (action === "set-sport") {
         this.setSportFilter(el.dataset.sport || "All");
       } else if (action === "clear-match-filter") {
@@ -201,8 +249,6 @@ const app = {
         this.setSlipStake(Number(el.dataset.stake), true);
       } else if (action === "share-poll") {
         this.sharePoll(el.dataset.marketId, el.dataset.sport);
-      } else if (action === "toggle-stats") {
-        this.toggleStats(el.dataset.matchId);
       } else if (action === "set-slip-filter") {
         this.slipFilter = el.dataset.filter || "ALL";
         this.render();
@@ -253,8 +299,10 @@ const app = {
     const raw = (window.location.hash || "#home").slice(1);
     const [pathPart, queryPart] = raw.split("?");
     const [v, s] = pathPart.split("/");
-    if (["home", "arena", "scores", "standings", "profile"].includes(v)) {
+    if (["home", "arena", "matches", "standings", "profile"].includes(v)) {
       this.view = v;
+    } else if (v === "scores") {
+      this.view = "matches";
     } else {
       this.view = "home";
     }
@@ -521,14 +569,6 @@ const app = {
     this.render();
   },
 
-  openSportFromHome(sport) {
-    if (this.homeIntent === "scores") {
-      this.go("scores", sport);
-    } else {
-      this.go("arena", sport);
-    }
-  },
-
   scrollToHighlightedPoll() {
     if (this.view !== "arena" || !this.highlightPollId) return;
     const card = document.querySelector(`[data-market-card="${CSS.escape(this.highlightPollId)}"]`);
@@ -587,7 +627,7 @@ const app = {
             </div>
           ` : `
             <div class="card" style="background:var(--bg-inset);padding:14px">
-              <div style="font-weight:700;margin-bottom:4px">Join CampusArena</div>
+              <div style="font-weight:700;margin-bottom:4px">Join GMC Hingoli Sports</div>
               <div style="font-size:0.8rem;color:var(--ink-muted);margin-bottom:10px">Start with 1,000 free points.</div>
               <button class="btn btn-primary" type="button" style="width:100%" data-action="open-auth">Sign In</button>
             </div>
@@ -596,8 +636,8 @@ const app = {
           <div style="display:flex;flex-direction:column;gap:8px">
             <button class="drawer-item" type="button" data-action="go" data-view="home"><span>Home Hub</span><span>→</span></button>
             <button class="drawer-item" type="button" data-action="go" data-view="arena"><span>Prediction Arena</span><span>→</span></button>
-            <button class="drawer-item" type="button" data-action="go" data-view="scores"><span>Live Scoreboards</span><span>→</span></button>
-            <button class="drawer-item" type="button" data-action="go" data-view="standings"><span>Campus Standings</span><span>→</span></button>
+            <button class="drawer-item" type="button" data-action="go" data-view="matches"><span>Match Schedule</span><span>→</span></button>
+            <button class="drawer-item" type="button" data-action="go" data-view="standings"><span>Standings</span><span>→</span></button>
             <button class="drawer-item" type="button" data-action="go" data-view="profile"><span>My Profile &amp; Slips</span><span>→</span></button>
           </div>
 
@@ -635,7 +675,7 @@ const app = {
     const main = document.getElementById("appMain");
     if (this.view === "home") this.renderHome(main);
     else if (this.view === "arena") this.renderArena(main);
-    else if (this.view === "scores") this.renderScores(main);
+    else if (this.view === "matches") this.renderMatches(main);
     else if (this.view === "standings") this.renderStandings(main);
     else if (this.view === "profile") this.renderProfile(main);
   },
@@ -655,12 +695,36 @@ const app = {
     }
   },
 
+  renderMatchPreviewCard(m) {
+    const openPolls = this.state.markets.filter(mk => mk.match_id === m.id && mk.status === "OPEN").length;
+    const statusBadgeClass = m.status === "LIVE" ? "badge-live" : m.status === "UPCOMING" ? "badge-locked" : "badge-settled";
+    return `
+      <button class="card card-click" type="button" data-action="go" data-view="arena" data-sport="${esc(m.sport)}" data-match-id="${esc(m.id)}">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge">${esc(m.sport)}</span>
+            ${m.venue ? `<span style="font-size:0.73rem;color:var(--ink-soft)">${esc(m.venue)}</span>` : ""}
+          </div>
+          <span class="badge ${statusBadgeClass}">${m.status === "LIVE" ? "● LIVE" : esc(m.status)}</span>
+        </div>
+        <div style="font-size:0.8rem;color:var(--ink-muted);font-weight:600">${esc(m.title)}</div>
+        <div class="scoreboard-teams" style="margin:8px 0">
+          <div style="font-weight:700;font-size:0.94rem">${esc(m.team_a)}</div>
+          <div class="badge">VS</div>
+          <div style="text-align:right;font-weight:700;font-size:0.94rem">${esc(m.team_b)}</div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.77rem;color:var(--ink-muted);gap:8px">
+          <span class="mono">${esc(fmtRelativeSchedule(m))}</span>
+          <span style="color:var(--yes);font-weight:700">${openPolls ? `${openPolls} Open Poll${openPolls > 1 ? "s" : ""} →` : "View Polls →"}</span>
+        </div>
+      </button>
+    `;
+  },
+
   renderHome(main) {
     const u = this.state.user;
     const liveMatches = this.state.matches.filter(m => m.status === "LIVE");
-    const featuredMatches = liveMatches.length
-      ? liveMatches.slice(0, 4)
-      : this.state.matches.filter(m => m.status === "UPCOMING" || m.status === "BREAK").slice(0, 2);
+    const upcomingMatches = this.state.matches.filter(m => m.status === "UPCOMING");
     const openMarkets = this.state.markets.filter(m => m.status === "OPEN");
     const activeSlips = this.state.user_predictions.filter(p => p.status === "LOCKED");
 
@@ -668,12 +732,12 @@ const app = {
       <section class="welcome-banner">
         <div>
           <h1 class="display" style="margin:0 0 6px;font-size:clamp(1.35rem,3vw,1.9rem);line-height:1.15">
-            ${u ? `${greeting()}, ${esc(u.display_name.split(" ")[0])}.` : "Campus matches, your call."}
+            ${u ? `${greeting()}, ${esc(u.display_name.split(" ")[0])}.` : "GMC Hingoli Sports — your call."}
           </h1>
           <p style="margin:0;color:var(--ink-muted);font-size:0.9rem;max-width:48ch">
             ${u
-              ? `${esc(u.house)} · ${activeSlips.length} active slip${activeSlips.length === 1 ? "" : "s"} · ${liveMatches.length} matches live right now.`
-              : "Pick a sport below to predict with free points, follow live scores, or check standings."}
+              ? `${esc(u.house)} · ${activeSlips.length} active slip${activeSlips.length === 1 ? "" : "s"} · ${liveMatches.length} live match${liveMatches.length === 1 ? "" : "es"} right now.`
+              : "See what is live right now, browse upcoming schedules, and predict with free points."}
           </p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -693,17 +757,34 @@ const app = {
         </div>
       </section>
 
-      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;gap:8px;flex-wrap:wrap">
-        <h2 class="display" style="margin:0;font-size:1.18rem">Pick your sport</h2>
-        <div style="display:flex;align-items:center;gap:10px">
-          <span style="font-size:0.78rem;color:var(--ink-soft)">${openMarkets.length} open markets</span>
-          <button class="btn btn-sm" type="button" data-action="go" data-view="standings">🏆 Standings →</button>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:8px">
+          <h2 class="display" style="margin:0;font-size:1.22rem">${liveMatches.length ? "Live Sports" : "Upcoming Matches"}</h2>
+          ${liveMatches.length ? `<span class="badge badge-live">${liveMatches.length} LIVE</span>` : ""}
         </div>
+        <button class="btn btn-sm" type="button" data-action="go" data-view="matches" data-sport="All">Full schedule →</button>
       </div>
 
-      <div class="intent-bar" role="tablist" aria-label="Choose sport destination">
-        <button class="intent-btn ${this.homeIntent === "arena" ? "active" : ""}" role="tab" aria-selected="${this.homeIntent === "arena"}" type="button" data-action="set-home-intent" data-intent="arena">🎯 Prediction Arena</button>
-        <button class="intent-btn ${this.homeIntent === "scores" ? "active" : ""}" role="tab" aria-selected="${this.homeIntent === "scores"}" type="button" data-action="set-home-intent" data-intent="scores">📊 Live Scoreboards</button>
+      ${liveMatches.length ? `
+        <div class="grid-2" style="margin-bottom:22px">
+          ${liveMatches.slice(0, 4).map(m => this.renderMatchPreviewCard(m)).join("")}
+        </div>
+      ` : upcomingMatches.length ? `
+        <div class="grid-2" style="margin-bottom:22px">
+          ${upcomingMatches.slice(0, 4).map(m => this.renderMatchPreviewCard(m)).join("")}
+        </div>
+      ` : `
+        <div class="empty-state" style="margin-bottom:22px">
+          No live or upcoming matches scheduled right now. Check <button class="btn btn-sm" type="button" data-action="go" data-view="arena" data-sport="All">Prediction Arena</button>.
+        </div>
+      `}
+
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+        <h2 class="display" style="margin:0;font-size:1.18rem">Pick your sport</h2>
+        <div style="display:flex;align-items:center;gap:10px">
+          <span style="font-size:0.78rem;color:var(--ink-soft)">${openMarkets.length} open polls</span>
+          <button class="btn btn-sm" type="button" data-action="go" data-view="standings">🏆 Standings →</button>
+        </div>
       </div>
 
       <div class="sports-hub-grid">
@@ -712,7 +793,7 @@ const app = {
           const live = this.state.matches.some(m => m.sport === sp && m.status === "LIVE");
           const openCnt = this.state.markets.filter(m => m.sport === sp && m.status === "OPEN").length;
           return `
-            <button class="sport-tile" type="button" data-action="open-sport-home" data-sport="${esc(sp)}">
+            <button class="sport-tile" type="button" data-action="go" data-view="arena" data-sport="${esc(sp)}">
               <div style="display:flex;justify-content:space-between;align-items:center;width:100%">
                 <div class="sport-icon-box">${meta.icon}</div>
                 ${live ? `<span class="badge badge-live">LIVE</span>` : `<span class="badge">${openCnt}</span>`}
@@ -726,32 +807,15 @@ const app = {
         }).join("")}
       </div>
 
-      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
-        <h2 class="display" style="margin:0;font-size:1.18rem">${liveMatches.length ? "Happening right now" : "Upcoming matches"}</h2>
-        <button class="btn btn-sm" type="button" data-action="go" data-view="scores" data-sport="All">All scores →</button>
-      </div>
-
-      ${featuredMatches.length ? `
-        <div class="grid-2">
-          ${featuredMatches.map(m => `
-            <button class="card card-click" type="button" data-action="go" data-view="arena" data-sport="${esc(m.sport)}" data-match-id="${esc(m.id)}">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-                <span class="badge">${esc(m.sport)}</span>
-                <span class="badge ${m.status === "LIVE" ? "badge-live" : ""}">${esc(m.status)}</span>
-              </div>
-              <div class="scoreboard-teams" style="margin:6px 0 8px">
-                <div><div style="font-weight:700;font-size:0.88rem">${esc(m.team_a)}</div><div class="team-score">${esc(m.score_a)}</div></div>
-                <div class="badge">VS</div>
-                <div style="text-align:right"><div style="font-weight:700;font-size:0.88rem">${esc(m.team_b)}</div><div class="team-score">${esc(m.score_b)}</div></div>
-              </div>
-              <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:var(--ink-muted)">
-                <span class="mono">${esc(m.period_info || m.start_time)}</span>
-                <span style="color:var(--yes);font-weight:700">Match Polls →</span>
-              </div>
-            </button>
-          `).join("")}
+      ${liveMatches.length && upcomingMatches.length ? `
+        <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
+          <h2 class="display" style="margin:0;font-size:1.12rem">Coming Up Next</h2>
+          <button class="btn btn-sm" type="button" data-action="go" data-view="matches" data-sport="All">View all →</button>
         </div>
-      ` : `<div class="empty-state">No live or upcoming matches right now. Check <button class="btn btn-sm" type="button" data-action="go" data-view="arena" data-sport="All">Prediction Arena</button>.</div>`}
+        <div class="grid-2">
+          ${upcomingMatches.slice(0, 2).map(m => this.renderMatchPreviewCard(m)).join("")}
+        </div>
+      ` : ""}
     `;
   },
 
@@ -779,8 +843,8 @@ const app = {
         if (!hay.includes(q)) return false;
       }
       if (this.arenaChip === "OPEN" && m.status !== "OPEN") return false;
-      if (this.arenaChip === "BACKED" && !myMarketIds.has(m.id)) return false;
-      if (this.arenaChip === "UNOPPOSED" && (!m.is_unopposed || m.status !== "OPEN")) return false;
+      if (this.arenaChip === "MY_PICKS" && !myMarketIds.has(m.id)) return false;
+      if (this.arenaChip === "ONE_SIDED" && (!m.is_unopposed || m.status !== "OPEN")) return false;
       return true;
     });
     return {
@@ -823,8 +887,8 @@ const app = {
     const chips = [
       { id: "ALL", label: "All" },
       { id: "OPEN", label: "Open" },
-      ...(this.state.user ? [{ id: "BACKED", label: "Backed by Me" }] : []),
-      { id: "UNOPPOSED", label: "Unopposed" },
+      ...(this.state.user ? [{ id: "MY_PICKS", label: "My Picks" }] : []),
+      { id: "ONE_SIDED", label: "1-Sided" },
     ];
 
     main.innerHTML = `
@@ -886,7 +950,7 @@ const app = {
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <span class="badge">${esc(m.sport)}</span>
-            ${m.is_unopposed && m.status === "OPEN" ? `<span class="badge badge-locked" title="Only one side has points so far">Unopposed</span>` : ""}
+            ${m.is_unopposed && m.status === "OPEN" ? `<span class="badge badge-locked" title="Only one side has picks so far — refunds 1.0x unless someone picks the other side">1-Sided</span>` : ""}
           </div>
           <div style="display:flex;align-items:center;gap:6px">
             <span class="badge ${m.status === "OPEN" ? "badge-open" : m.status === "LOCKED" ? "badge-locked" : "badge-settled"}">
@@ -901,9 +965,9 @@ const app = {
         ${match ? `
           <div style="font-size:0.75rem;color:var(--ink-muted);background:var(--bg-inset);padding:5px 9px;border-radius:8px;margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;gap:8px">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-              <strong>${esc(match.team_a)}</strong> <span class="mono">${esc(match.score_a)}</span> vs <span class="mono">${esc(match.score_b)}</span> <strong>${esc(match.team_b)}</strong>
+              <strong>${esc(match.team_a)}</strong> vs <strong>${esc(match.team_b)}</strong>
             </span>
-            <span class="mono" style="flex-shrink:0;color:${match.status === "LIVE" ? "var(--no)" : "var(--ink-soft)"};font-weight:700">${esc(match.status)}</span>
+            <span class="mono" style="flex-shrink:0;color:${match.status === "LIVE" ? "var(--no)" : match.status === "UPCOMING" ? "var(--gold)" : "var(--ink-soft)"};font-weight:700">${match.status === "LIVE" ? "● LIVE" : esc(match.status)}</span>
           </div>
         ` : ""}
 
@@ -1146,21 +1210,35 @@ const app = {
   },
 
   renderPopupSimHtml(math) {
+    const netProfit = Math.max(0, roundPts(math.projPay - math.stake));
+    const isRefundOnly = math.stake > 0 && netProfit <= 0;
     const multNote = math.curMult && math.stake > 0 && math.curMult !== math.projMult
       ? `${math.curMult.toFixed(2)}x → ${math.projMult.toFixed(2)}x`
       : `${math.projMult.toFixed(2)}x`;
     return `
-      <div>
-        <span style="color:var(--ink-soft);display:block;font-size:0.68rem">Your Mult</span>
-        <strong class="mono">${multNote}</strong>
+      <div class="payout-hero ${isRefundOnly ? "is-refund-only" : ""}">
+        <div>
+          <div class="payout-hero-label">${isRefundOnly ? "Est. Payout (1.0x So Far)" : "Est. Payout If You Win"}</div>
+          <div class="payout-hero-amount">${fmtPts(math.projPay)} pts</div>
+          <div class="payout-hero-sub">
+            ${isRefundOnly
+              ? "Only 1 side has picks right now — grows when others pick the opposite side"
+              : `Stake ${fmtPts(math.stake)} pts + ${fmtPts(netProfit)} pts profit`}
+          </div>
+        </div>
+        <div class="payout-profit-pill">
+          ${isRefundOnly ? "1.00x" : `+${fmtPts(netProfit)} pts`}
+        </div>
       </div>
-      <div>
-        <span style="color:var(--ink-soft);display:block;font-size:0.68rem">Est. Payout</span>
-        <strong class="mono" style="color:var(--yes)">${fmtPts(math.projPay)} pts</strong>
-      </div>
-      <div>
-        <span style="color:var(--ink-soft);display:block;font-size:0.68rem">Net</span>
-        <strong class="mono">+${fmtPts(Math.max(0, math.projPay - math.stake))}</strong>
+      <div class="sim-meta-row">
+        <div>
+          <span style="color:var(--ink-soft);display:block;font-size:0.68rem">Multiplier</span>
+          <strong class="mono">${multNote}</strong>
+        </div>
+        <div style="text-align:right">
+          <span style="color:var(--ink-soft);display:block;font-size:0.68rem">Your Stake</span>
+          <strong class="mono">${fmtPts(math.stake)} pts</strong>
+        </div>
       </div>
     `;
   },
@@ -1237,64 +1315,68 @@ const app = {
     }
   },
 
-  renderScores(main) {
-    const matches = this.state.matches.filter(m => this.sportFilter === "All" || m.sport === this.sportFilter);
+  renderMatches(main) {
+    const bySport = this.state.matches.filter(m => this.sportFilter === "All" || m.sport === this.sportFilter);
+    const liveCnt = bySport.filter(m => m.status === "LIVE").length;
+    const upcCnt = bySport.filter(m => m.status === "UPCOMING").length;
+    const pastCnt = bySport.filter(m => m.status === "PAST").length;
+    const matches = bySport.filter(m => this.matchStatusFilter === "ALL" || m.status === this.matchStatusFilter);
+    const statusTabs = [
+      { id: "ALL", label: `All (${bySport.length})` },
+      { id: "LIVE", label: `Live (${liveCnt})` },
+      { id: "UPCOMING", label: `Upcoming (${upcCnt})` },
+      { id: "PAST", label: `Past (${pastCnt})` },
+    ];
+
     main.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px">
-        <h1 class="display" style="margin:0;font-size:1.4rem">Scoreboards</h1>
+      <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+        <h1 class="display" style="margin:0;font-size:1.4rem">Match Schedule</h1>
+        <span class="mono" style="font-size:0.78rem;color:var(--ink-soft)">${liveCnt} live · ${upcCnt} upcoming</span>
       </div>
       ${this.renderSportStrip()}
+      <div class="arena-filter-chips" style="margin-bottom:14px">
+        ${statusTabs.map(t => `
+          <button class="sport-pill ${this.matchStatusFilter === t.id ? "active" : ""}" type="button" data-action="set-match-status" data-status="${t.id}">${t.label}</button>
+        `).join("")}
+      </div>
       ${matches.length ? `
         <div class="grid-2">
           ${matches.map(m => {
-            const open = this.expandedStats.has(m.id);
-            const stats = m.player_stats || [];
             const polls = this.state.markets.filter(mk => mk.match_id === m.id && mk.status === "OPEN").length;
+            const totalPolls = this.state.markets.filter(mk => mk.match_id === m.id).length;
+            const badgeClass = m.status === "LIVE" ? "badge-live" : m.status === "UPCOMING" ? "badge-locked" : "badge-settled";
             return `
               <article class="card">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
                   <span class="badge">${esc(m.sport)}</span>
-                  <span class="badge ${m.status === "LIVE" ? "badge-live" : ""}">${esc(m.status)}</span>
+                  <span class="badge ${badgeClass}">${m.status === "LIVE" ? "● LIVE" : esc(m.status)}</span>
                 </div>
                 <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap">
                   <h3 style="margin:0;font-size:1rem">${esc(m.title)}</h3>
-                  <span style="font-size:0.74rem;color:var(--ink-soft)">${esc(m.venue)}</span>
+                  ${m.venue ? `<span style="font-size:0.74rem;color:var(--ink-soft)">${esc(m.venue)}</span>` : ""}
                 </div>
                 <div class="scoreboard-teams">
-                  <div><div style="font-weight:700;font-size:0.9rem">${esc(m.team_a)}</div><div class="team-score">${esc(m.score_a)}</div></div>
+                  <div style="font-weight:700;font-size:0.95rem">${esc(m.team_a)}</div>
                   <div class="badge">VS</div>
-                  <div style="text-align:right"><div style="font-weight:700;font-size:0.9rem">${esc(m.team_b)}</div><div class="team-score">${esc(m.score_b)}</div></div>
+                  <div style="text-align:right;font-weight:700;font-size:0.95rem">${esc(m.team_b)}</div>
                 </div>
-                <div style="font-size:0.78rem;color:var(--ink-muted);margin-bottom:8px">
-                  <strong class="mono">${esc(m.period_info || m.start_time)}</strong> · ${fmtTimeAgo(m.updated_at)}
-                </div>
-                ${m.commentary ? `<p style="margin:0 0 10px;font-size:0.8rem;color:var(--ink-muted)">${esc(m.commentary)}</p>` : ""}
-                <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                  <button class="btn btn-sm" type="button" data-action="toggle-stats" data-match-id="${esc(m.id)}">${open ? "Hide" : "Player"} Stats (${stats.length})</button>
-                  ${polls ? `<button class="btn btn-sm btn-yes" type="button" data-action="go" data-view="arena" data-sport="${esc(m.sport)}" data-match-id="${esc(m.id)}">${polls} Open Poll${polls > 1 ? "s" : ""} →</button>` : ""}
-                </div>
-                ${open ? `
-                  <div class="table-wrap" style="margin-top:10px;border-top:1px dashed var(--line);padding-top:8px">
-                    <table class="data-table">
-                      <thead><tr><th>Player</th><th>Side</th><th>Stat</th><th>Note</th></tr></thead>
-                      <tbody>
-                        ${stats.map(s => `<tr><td><strong>${esc(s.player)}</strong></td><td>${esc(s.team)}</td><td class="mono">${esc(s.stat)}</td><td>${esc(s.note || "")}</td></tr>`).join("")}
-                      </tbody>
-                    </table>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.78rem;color:var(--ink-muted)">
+                  <div>
+                    <strong class="mono">${esc(fmtRelativeSchedule(m))}</strong>
+                    ${m.scheduled_at ? ` · <span>${esc(fmtMatchTime(m.scheduled_at))}</span>` : ""}
                   </div>
-                ` : ""}
+                  ${totalPolls ? `
+                    <button class="btn btn-sm ${polls ? "btn-yes" : ""}" type="button" data-action="go" data-view="arena" data-sport="${esc(m.sport)}" data-match-id="${esc(m.id)}">
+                      ${polls ? `${polls} Open Poll${polls > 1 ? "s" : ""} →` : "View Polls →"}
+                    </button>
+                  ` : ""}
+                </div>
               </article>
             `;
           }).join("")}
         </div>
-      ` : `<div class="empty-state">No matches in ${esc(this.sportFilter)}.</div>`}
+      ` : `<div class="empty-state">No matches found for this filter.</div>`}
     `;
-  },
-
-  toggleStats(id) {
-    if (this.expandedStats.has(id)) this.expandedStats.delete(id);
-    else this.expandedStats.add(id);
-    this.render();
   },
 
   renderStandings(main) {
@@ -1314,7 +1396,7 @@ const app = {
     const meInTop = me && leaders.some(s => s.id === me.id);
 
     main.innerHTML = `
-      <h1 class="display" style="margin:0 0 14px;font-size:1.4rem">Campus Standings</h1>
+      <h1 class="display" style="margin:0 0 14px;font-size:1.4rem">GMC Hingoli Standings</h1>
       <div class="card" style="margin-bottom:16px">
         <h3 style="margin:0 0 12px;font-size:1rem">House Cup</h3>
         ${houses.length ? houses.map((h, i) => `
@@ -1365,7 +1447,7 @@ const app = {
     if (!u) {
       main.innerHTML = `
         <div class="empty-state">
-          <h2 class="display" style="margin-top:0">Your Campus Pass</h2>
+          <h2 class="display" style="margin-top:0">Your GMC Hingoli Pass</h2>
           <p>Sign in to view your locked prediction slips, balance history, and favorite sport.</p>
           <button class="btn btn-primary" type="button" data-action="open-auth">Sign In</button>
         </div>
@@ -1488,12 +1570,12 @@ const app = {
 
   openRulesModal() {
     this.openModal(`
-      <h2 class="display" style="margin:0 0 8px">How CampusArena Works</h2>
+      <h2 class="display" style="margin:0 0 8px">How GMC Hingoli Sports Works</h2>
       <ul style="margin:0 0 14px;padding-left:18px;font-size:0.88rem;color:var(--ink-muted);display:flex;flex-direction:column;gap:6px">
         <li>Every new player receives <strong>1,000 free points</strong> (zero real money).</li>
         <li>Pick an option. Once locked, slips cannot be edited or canceled.</li>
         <li>Winners split <strong>100% of the losing pool</strong> proportionally.</li>
-        <li>If a poll is unopposed or abandoned, everyone gets a <strong>1.0x refund</strong>.</li>
+        <li>If all points are on only one side (1-sided) or a poll is voided, everyone gets a <strong>1.0x refund</strong>.</li>
       </ul>
       <button class="btn btn-primary" type="button" style="width:100%" data-action="close-modal">Got it</button>
     `);
@@ -1503,7 +1585,7 @@ const app = {
     const fb = this.config.firebase_enabled;
     this.openModal(`
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
-        <h2 class="display" style="margin:0">Sign in to CampusArena</h2>
+        <h2 class="display" style="margin:0">Sign in to GMC Hingoli Sports</h2>
         <button class="btn btn-sm" type="button" data-action="close-modal" aria-label="Close">✕</button>
       </div>
       <p style="margin:0 0 14px;font-size:0.84rem;color:var(--ink-muted)">Sign in with Google. New players automatically start with 1,000 free points.</p>

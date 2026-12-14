@@ -1,4 +1,4 @@
-/* CampusArena Hidden /admin Operator Console */
+/* GMC Hingoli Sports Hidden /admin Operator Console */
 
 const SPORTS = [
   "Cricket", "Football", "Badminton", "Carrom",
@@ -24,29 +24,36 @@ function fmtTimeAgo(iso) {
   if (diff < 60) return `${diff}s ago`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return new Date(iso).toLocaleDateString();
+  return new Date(iso).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
 }
 
-function computeSteppedScore(raw, kind, delta) {
-  const s = String(raw ?? "0").trim();
-  const cricketMatch = s.match(/^(\d+)\/(\d+)(.*)$/);
-  if (cricketMatch) {
-    let runs = parseInt(cricketMatch[1], 10);
-    let wickets = parseInt(cricketMatch[2], 10);
-    const tail = cricketMatch[3] || "";
-    if (kind === "wicket") {
-      wickets = Math.min(10, Math.max(0, wickets + delta));
-    } else {
-      runs = Math.max(0, runs + delta);
-    }
-    return `${runs}/${wickets}${tail}`;
-  }
-  const numMatch = s.match(/^(\d+)(.*)$/);
-  if (numMatch) {
-    const val = Math.max(0, parseInt(numMatch[1], 10) + delta);
-    return `${val}${numMatch[2] || ""}`;
-  }
-  return s;
+function fmtMatchTime(iso) {
+  if (!iso) return "Schedule TBD";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString("en-IN", {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+function toLocalDatetimeInput(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromLocalDatetimeInput(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toISOString();
 }
 
 const admin = {
@@ -59,7 +66,6 @@ const admin = {
   tab: "markets",
   sportFilter: "All",
   showSettled: false,
-  editingStats: [],
   newOptions: ["YES", "NO"],
   editingOptions: [],
   es: null,
@@ -89,6 +95,14 @@ const admin = {
       await cfgTask;
       this.render();
     }
+    setInterval(() => {
+      if (!this.token || !this.state || document.getElementById("modalRoot").innerHTML) return;
+      const nowMs = Date.now();
+      const hasDue = (this.state.matches || []).some(m =>
+        m.status === "UPCOMING" && m.scheduled_at && new Date(m.scheduled_at).getTime() <= nowMs
+      );
+      if (hasDue) this.refresh();
+    }, 15000);
   },
 
   bindGlobalEvents() {
@@ -149,13 +163,10 @@ const admin = {
         this.openReverseModal(el.dataset.marketId, el.dataset.reopen === "true");
       } else if (action === "edit-match") {
         this.editMatchModal(el.dataset.matchId);
-      } else if (action === "step-score") {
-        this.stepMatchScore(
-          el.dataset.matchId,
-          el.dataset.side,
-          el.dataset.kind || "score",
-          Number(el.dataset.delta || 0)
-        );
+      } else if (action === "start-match") {
+        this.setMatchStatus(el.dataset.matchId, "LIVE");
+      } else if (action === "end-match") {
+        this.endMatch(el.dataset.matchId);
       } else if (action === "adjust-user") {
         this.adjustModal(el.dataset.userId);
       } else if (action === "toggle-test-user") {
@@ -184,13 +195,6 @@ const admin = {
         const idx = Number(el.dataset.idx);
         this.editingOptions.splice(idx, 1);
         this.renderEditOptions();
-      } else if (action === "add-stat") {
-        this.editingStats.push({ player: "", team: "", stat: "", note: "" });
-        this.renderStatInputs();
-      } else if (action === "rm-stat") {
-        const idx = Number(el.dataset.idx);
-        this.editingStats.splice(idx, 1);
-        this.renderStatInputs();
       }
     });
 
@@ -206,12 +210,6 @@ const admin = {
         this.newOptions[Number(target.dataset.newOptIdx)] = target.value;
       } else if (target.dataset.editOptIdx !== undefined) {
         this.editingOptions[Number(target.dataset.editOptIdx)].label = target.value;
-      } else if (target.dataset.statIdx !== undefined) {
-        const idx = Number(target.dataset.statIdx);
-        const field = target.dataset.statField;
-        if (this.editingStats[idx] && field) {
-          this.editingStats[idx][field] = target.value;
-        }
       }
     });
 
@@ -511,12 +509,12 @@ const admin = {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap">
         <div style="display:flex;gap:6px;overflow-x:auto">
           <button class="btn btn-sm ${this.tab === "markets" ? "btn-primary" : ""}" type="button" data-action="set-tab" data-tab="markets">Markets</button>
-          <button class="btn btn-sm ${this.tab === "matches" ? "btn-primary" : ""}" type="button" data-action="set-tab" data-tab="matches">Scores</button>
+          <button class="btn btn-sm ${this.tab === "matches" ? "btn-primary" : ""}" type="button" data-action="set-tab" data-tab="matches">Matches</button>
           <button class="btn btn-sm ${this.tab === "users" ? "btn-primary" : ""}" type="button" data-action="set-tab" data-tab="users">Users</button>
           <button class="btn btn-sm ${this.tab === "audit" ? "btn-primary" : ""}" type="button" data-action="set-tab" data-tab="audit">Audit</button>
         </div>
         ${this.tab === "markets" ? `<button class="btn btn-sm btn-primary" type="button" data-action="new-market">+ New</button>` : ""}
-        ${this.tab === "matches" ? `<button class="btn btn-sm btn-primary" type="button" data-action="new-match">+ Match</button>` : ""}
+        ${this.tab === "matches" ? `<button class="btn btn-sm btn-primary" type="button" data-action="new-match">+ Schedule</button>` : ""}
       </div>
 
       ${["markets", "matches"].includes(this.tab) ? this.renderSportChips() : ""}
@@ -559,7 +557,7 @@ const admin = {
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <span class="badge">${esc(m.sport)}</span>
-            ${m.is_unopposed && isEditable ? `<span class="badge badge-locked">Unopposed</span>` : ""}
+            ${m.is_unopposed && isEditable ? `<span class="badge badge-locked">1-Sided</span>` : ""}
           </div>
           <div style="display:flex;align-items:center;gap:6px">
             <span class="badge ${m.status === "OPEN" ? "badge-open" : m.status === "LOCKED" ? "badge-locked" : "badge-settled"}">${esc(m.status)}${m.outcome ? ` · ${esc(m.outcome)}` : ""}</span>
@@ -641,38 +639,20 @@ const admin = {
     el.innerHTML = (activeHtml || `<div class="empty-state">No active markets. Tap <strong>+ New</strong> to create one.</div>`) + settledBlock;
   },
 
-  renderScoreSteppers(m, side) {
-    const raw = side === "a" ? m.score_a : m.score_b;
-    const isCricket = /^\d+\/\d+/.test(String(raw || "").trim());
-    if (isCricket) {
-      return `
-        <div class="step-group">
-          <button class="step-btn" type="button" data-action="step-score" data-match-id="${esc(m.id)}" data-side="${side}" data-kind="score" data-delta="1">+1</button>
-          <button class="step-btn" type="button" data-action="step-score" data-match-id="${esc(m.id)}" data-side="${side}" data-kind="score" data-delta="4">+4</button>
-          <button class="step-btn" type="button" data-action="step-score" data-match-id="${esc(m.id)}" data-side="${side}" data-kind="score" data-delta="6">+6</button>
-          <button class="step-btn" type="button" data-action="step-score" data-match-id="${esc(m.id)}" data-side="${side}" data-kind="wicket" data-delta="1">+W</button>
-        </div>
-      `;
+  async setMatchStatus(matchId, status) {
+    try {
+      await this.api("PATCH", `/api/admin/matches/${matchId}`, { status });
+      this.toast(`Match marked ${status}.`, "success");
+      await this.refresh();
+    } catch (e) {
+      this.toast(e.message, "error");
     }
-    if (/^\d+/.test(String(raw || "").trim())) {
-      return `
-        <div class="step-group">
-          <button class="step-btn" type="button" data-action="step-score" data-match-id="${esc(m.id)}" data-side="${side}" data-kind="score" data-delta="-1">-1</button>
-          <button class="step-btn" type="button" data-action="step-score" data-match-id="${esc(m.id)}" data-side="${side}" data-kind="score" data-delta="1">+1</button>
-        </div>
-      `;
-    }
-    return `<span style="font-size:0.7rem;color:var(--ink-soft)">Edit</span>`;
   },
 
-  async stepMatchScore(matchId, side, kind, delta) {
-    const m = this.state?.matches?.find(x => x.id === matchId);
-    if (!m) return;
-    const key = side === "a" ? "score_a" : "score_b";
-    const nextVal = computeSteppedScore(m[key], kind, delta);
+  async endMatch(matchId) {
     try {
-      await this.api("PATCH", `/api/admin/matches/${matchId}`, { [key]: nextVal });
-      this.toast(`Updated ${side === "a" ? m.team_a : m.team_b}: ${nextVal}`, "success");
+      await this.api("POST", `/api/admin/matches/${matchId}/end`, {});
+      this.toast("Match ended (moved to PAST).", "success");
       await this.refresh();
     } catch (e) {
       this.toast(e.message, "error");
@@ -693,34 +673,42 @@ const admin = {
         </div>
         ${list.length ? `
           <div class="grid-2">
-            ${list.map(m => `
-              <div class="card">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px">
-                  <span class="badge">${esc(m.title)}</span>
-                  <span class="badge ${m.status === "LIVE" ? "badge-live" : ""}">${esc(m.status)}</span>
+            ${list.map(m => {
+              const badgeCls = m.status === "LIVE" ? "badge-live" : m.status === "UPCOMING" ? "badge-locked" : "badge-settled";
+              return `
+                <div class="card">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px">
+                    <span class="badge">${esc(m.title)}</span>
+                    <span class="badge ${badgeCls}">${m.status === "LIVE" ? "● LIVE" : esc(m.status)}</span>
+                  </div>
+                  <div class="scoreboard-teams">
+                    <div style="font-weight:700;font-size:0.92rem">${esc(m.team_a)}</div>
+                    <div class="badge">VS</div>
+                    <div style="text-align:right;font-weight:700;font-size:0.92rem">${esc(m.team_b)}</div>
+                  </div>
+                  <div style="font-size:0.76rem;color:var(--ink-muted);margin-bottom:10px">
+                    <div class="mono">${m.scheduled_at ? `Start: ${esc(fmtMatchTime(m.scheduled_at))}` : "No start time set"}</div>
+                    ${m.venue ? `<div>Venue: ${esc(m.venue)}</div>` : ""}
+                    ${m.status === "PAST" && m.ended_at ? `<div class="mono">Ended ${esc(fmtTimeAgo(m.ended_at))}</div>` : ""}
+                  </div>
+                  <div style="display:flex;justify-content:flex-end;align-items:center;gap:6px;flex-wrap:wrap">
+                    ${m.status === "UPCOMING" ? `
+                      <button class="btn btn-sm btn-yes" type="button" data-action="start-match" data-match-id="${esc(m.id)}">▶ Start Now</button>
+                    ` : ""}
+                    ${m.status !== "PAST" ? `
+                      <button class="btn btn-sm btn-no" type="button" data-action="end-match" data-match-id="${esc(m.id)}">■ End Match</button>
+                    ` : ""}
+                    <button class="btn btn-sm btn-primary" type="button" data-action="edit-match" data-match-id="${esc(m.id)}">✎ Edit</button>
+                  </div>
                 </div>
-                <div class="scoreboard-teams">
-                  <div><div style="font-weight:700;font-size:0.88rem">${esc(m.team_a)}</div><div class="team-score">${esc(m.score_a)}</div></div>
-                  <div class="badge">VS</div>
-                  <div style="text-align:right"><div style="font-weight:700;font-size:0.88rem">${esc(m.team_b)}</div><div class="team-score">${esc(m.score_b)}</div></div>
-                </div>
-                <div class="step-bar">
-                  ${this.renderScoreSteppers(m, "a")}
-                  <span style="flex:1;text-align:center;font-size:0.7rem;color:var(--ink-soft)">Quick Score</span>
-                  ${this.renderScoreSteppers(m, "b")}
-                </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                  <span style="font-size:0.76rem;color:var(--ink-muted)">${esc(m.period_info || m.start_time)}</span>
-                  <button class="btn btn-sm btn-primary" type="button" data-action="edit-match" data-match-id="${esc(m.id)}">✎ Edit</button>
-                </div>
-              </div>
-            `).join("")}
+              `;
+            }).join("")}
           </div>
-        ` : `<div class="empty-state">No ${esc(sp)} fixtures yet.</div>`}
+        ` : `<div class="empty-state">No ${esc(sp)} matches scheduled yet.</div>`}
       `;
     }
 
-    el.innerHTML = html || `<div class="empty-state">No matches yet.</div>`;
+    el.innerHTML = html || `<div class="empty-state">No matches scheduled yet. Tap <strong>+ Schedule</strong> to add one.</div>`;
   },
 
   renderUsers(el, users) {
@@ -919,33 +907,37 @@ const admin = {
 
   openNewMatchModal() {
     const defaultSport = this.sportFilter !== "All" ? this.sportFilter : SPORTS[0];
+    const defaultSched = toLocalDatetimeInput(new Date(Date.now() + 30 * 60 * 1000).toISOString());
     this.openModal(`
-      <h3 class="display" style="margin-top:0">New Match</h3>
+      <h3 class="display" style="margin-top:0">Schedule Match</h3>
+      <div class="alert-box">
+        Matches automatically move from <strong>UPCOMING</strong> to <strong>LIVE</strong> at their scheduled time. Matches stay <strong>LIVE</strong> until an operator manually ends them.
+      </div>
       <form data-form="new-match">
         <div class="grid-2">
           <div class="form-field"><label class="form-label" for="nMatSport">Sport</label>
             <select class="select" id="nMatSport">${SPORTS.map(s => `<option ${s === defaultSport ? "selected" : ""}>${esc(s)}</option>`).join("")}</select>
           </div>
-          <div class="form-field"><label class="form-label" for="nMatStatus">Status</label>
-            <select class="select" id="nMatStatus"><option>UPCOMING</option><option>LIVE</option><option>BREAK</option><option>COMPLETED</option></select>
+          <div class="form-field"><label class="form-label" for="nMatStatus">Initial Status</label>
+            <select class="select" id="nMatStatus">
+              <option value="UPCOMING" selected>UPCOMING (Auto-Live at start)</option>
+              <option value="LIVE">LIVE (Start immediately)</option>
+              <option value="PAST">PAST (Already ended)</option>
+            </select>
           </div>
         </div>
-        <div class="form-field"><label class="form-label" for="nMatTitle">Title</label><input class="input" id="nMatTitle" maxlength="120" placeholder="Semi-Final" required /></div>
+        <div class="form-field"><label class="form-label" for="nMatTitle">Match Title</label><input class="input" id="nMatTitle" maxlength="120" placeholder="Semi-Final" required /></div>
         <div class="grid-2">
           <div class="form-field"><label class="form-label" for="nMatA">Team A</label><input class="input" id="nMatA" maxlength="60" required /></div>
           <div class="form-field"><label class="form-label" for="nMatB">Team B</label><input class="input" id="nMatB" maxlength="60" required /></div>
-          <div class="form-field"><label class="form-label" for="nMatSA">Score A</label><input class="input mono" id="nMatSA" maxlength="32" value="0" /></div>
-          <div class="form-field"><label class="form-label" for="nMatSB">Score B</label><input class="input mono" id="nMatSB" maxlength="32" value="0" /></div>
         </div>
         <div class="grid-2">
-          <div class="form-field"><label class="form-label" for="nMatPer">Period / Info</label><input class="input" id="nMatPer" maxlength="80" placeholder="Starts 19:30" /></div>
-          <div class="form-field"><label class="form-label" for="nMatTime">Start Time</label><input class="input" id="nMatTime" maxlength="40" placeholder="19:30 IST" /></div>
+          <div class="form-field"><label class="form-label" for="nMatSched">Scheduled Start</label><input class="input mono" id="nMatSched" type="datetime-local" value="${esc(defaultSched)}" required /></div>
+          <div class="form-field"><label class="form-label" for="nMatVenue">Venue</label><input class="input" id="nMatVenue" maxlength="80" placeholder="Main Ground" /></div>
         </div>
-        <div class="form-field"><label class="form-label" for="nMatVenue">Venue</label><input class="input" id="nMatVenue" maxlength="80" placeholder="Main Ground" /></div>
-        <div class="form-field"><label class="form-label" for="nMatCom">Commentary</label><input class="input" id="nMatCom" maxlength="400" placeholder="Match preview or update" /></div>
         <div style="display:flex;gap:8px;justify-content:flex-end">
           <button class="btn" type="button" data-action="close-modal">Cancel</button>
-          <button class="btn btn-primary" type="submit">Add</button>
+          <button class="btn btn-primary" type="submit">Schedule Match</button>
         </div>
       </form>
     `);
@@ -959,15 +951,11 @@ const admin = {
         venue: document.getElementById("nMatVenue").value,
         team_a: document.getElementById("nMatA").value,
         team_b: document.getElementById("nMatB").value,
-        score_a: document.getElementById("nMatSA").value,
-        score_b: document.getElementById("nMatSB").value,
-        period_info: document.getElementById("nMatPer").value,
-        start_time: document.getElementById("nMatTime").value,
-        commentary: document.getElementById("nMatCom").value,
+        scheduled_at: fromLocalDatetimeInput(document.getElementById("nMatSched").value),
         status: document.getElementById("nMatStatus").value,
       });
       this.closeModal();
-      this.toast("Match added.", "success");
+      this.toast("Match scheduled.", "success");
       await this.refresh();
     } catch (e) { this.toast(e.message, "error"); }
   },
@@ -1121,53 +1109,28 @@ const admin = {
   editMatchModal(id) {
     const m = this.state.matches.find(x => x.id === id);
     if (!m) return;
-    this.editingStats = JSON.parse(JSON.stringify(m.player_stats || []));
     this.openModal(`
-      <h3 class="display" style="margin-top:0">Edit Match</h3>
+      <h3 class="display" style="margin-top:0">Edit Scheduled Match</h3>
       <form data-form="edit-match" data-match-id="${esc(id)}">
         <div class="grid-2">
           <div class="form-field"><label class="form-label" for="mSport">Sport</label><select class="select" id="mSport">${SPORTS.map(s => `<option ${m.sport === s ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></div>
-          <div class="form-field"><label class="form-label" for="mSt">Status</label><select class="select" id="mSt">${["UPCOMING", "LIVE", "BREAK", "COMPLETED"].map(s => `<option ${m.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></div>
+          <div class="form-field"><label class="form-label" for="mSt">Status</label><select class="select" id="mSt">${["UPCOMING", "LIVE", "PAST"].map(s => `<option ${m.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></div>
         </div>
         <div class="form-field"><label class="form-label" for="mTitle">Title</label><input class="input" id="mTitle" maxlength="120" value="${esc(m.title)}" required /></div>
         <div class="grid-2">
           <div class="form-field"><label class="form-label" for="mA">Team A</label><input class="input" id="mA" maxlength="60" value="${esc(m.team_a)}" required /></div>
           <div class="form-field"><label class="form-label" for="mB">Team B</label><input class="input" id="mB" maxlength="60" value="${esc(m.team_b)}" required /></div>
-          <div class="form-field"><label class="form-label" for="sA">Score A</label><input class="input mono" id="sA" maxlength="32" value="${esc(m.score_a)}" /></div>
-          <div class="form-field"><label class="form-label" for="sB">Score B</label><input class="input mono" id="sB" maxlength="32" value="${esc(m.score_b)}" /></div>
         </div>
         <div class="grid-2">
-          <div class="form-field"><label class="form-label" for="mPer">Period</label><input class="input" id="mPer" maxlength="80" value="${esc(m.period_info)}" /></div>
-          <div class="form-field"><label class="form-label" for="mStart">Start Time</label><input class="input" id="mStart" maxlength="40" value="${esc(m.start_time)}" /></div>
+          <div class="form-field"><label class="form-label" for="mSched">Scheduled Start</label><input class="input mono" id="mSched" type="datetime-local" value="${esc(toLocalDatetimeInput(m.scheduled_at))}" /></div>
+          <div class="form-field"><label class="form-label" for="mVenue">Venue</label><input class="input" id="mVenue" maxlength="80" value="${esc(m.venue)}" /></div>
         </div>
-        <div class="form-field"><label class="form-label" for="mVenue">Venue</label><input class="input" id="mVenue" maxlength="80" value="${esc(m.venue)}" /></div>
-        <div class="form-field"><label class="form-label" for="mCom">Commentary</label><input class="input" id="mCom" maxlength="400" value="${esc(m.commentary)}" /></div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin:8px 0">
-          <strong style="font-size:0.84rem">Player Stats</strong>
-          <button class="btn btn-sm" type="button" data-action="add-stat">+</button>
-        </div>
-        <div id="statInputs"></div>
         <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
           <button class="btn" type="button" data-action="close-modal">Cancel</button>
           <button class="btn btn-primary" type="submit">Save</button>
         </div>
       </form>
     `);
-    this.renderStatInputs();
-  },
-
-  renderStatInputs() {
-    const el = document.getElementById("statInputs");
-    if (!el) return;
-    el.innerHTML = this.editingStats.map((s, i) => `
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr auto;gap:5px;margin-bottom:6px">
-        <input class="input" maxlength="60" placeholder="Player" value="${esc(s.player)}" data-stat-idx="${i}" data-stat-field="player" />
-        <input class="input" maxlength="60" placeholder="Team" value="${esc(s.team)}" data-stat-idx="${i}" data-stat-field="team" />
-        <input class="input" maxlength="60" placeholder="Stat" value="${esc(s.stat)}" data-stat-idx="${i}" data-stat-field="stat" />
-        <input class="input" maxlength="120" placeholder="Note" value="${esc(s.note || "")}" data-stat-idx="${i}" data-stat-field="note" />
-        <button class="btn btn-sm btn-no" type="button" data-action="rm-stat" data-idx="${i}">✕</button>
-      </div>
-    `).join("") || `<div style="font-size:0.78rem;color:var(--ink-soft)">No stats.</div>`;
   },
 
   async saveMatch(id) {
@@ -1177,17 +1140,12 @@ const admin = {
         title: document.getElementById("mTitle").value,
         team_a: document.getElementById("mA").value,
         team_b: document.getElementById("mB").value,
-        score_a: document.getElementById("sA").value,
-        score_b: document.getElementById("sB").value,
         status: document.getElementById("mSt").value,
-        period_info: document.getElementById("mPer").value,
-        start_time: document.getElementById("mStart").value,
+        scheduled_at: fromLocalDatetimeInput(document.getElementById("mSched").value),
         venue: document.getElementById("mVenue").value,
-        commentary: document.getElementById("mCom").value,
-        player_stats: this.editingStats.filter(s => (s.player || "").trim()),
       });
       this.closeModal();
-      this.toast("Updated.", "success");
+      this.toast("Match updated.", "success");
       await this.refresh();
     } catch (e) { this.toast(e.message, "error"); }
   },

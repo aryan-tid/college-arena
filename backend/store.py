@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from backend.config import PLACEHOLDER_SECRETS, Settings
@@ -33,7 +33,45 @@ SUPPORTED_SPORTS = [
     "Volleyball",
     "Table Tennis",
 ]
-ALLOWED_MATCH_STATUSES = {"UPCOMING", "LIVE", "BREAK", "COMPLETED"}
+ALLOWED_MATCH_STATUSES = {"UPCOMING", "LIVE", "PAST"}
+
+
+def _normalize_match_status(raw: str | None) -> str:
+    val = str(raw or "UPCOMING").strip().upper()
+    if val == "COMPLETED":
+        return "PAST"
+    if val == "BREAK":
+        return "LIVE"
+    return val
+
+
+def _parse_iso_datetime(raw: str | None) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def _resolve_match_status(stored_status: str, scheduled_at: str, now_dt: datetime | None = None) -> str:
+    status = _normalize_match_status(stored_status)
+    if status == "PAST":
+        return "PAST"
+    if status == "LIVE":
+        return "LIVE"
+    sched_dt = _parse_iso_datetime(scheduled_at)
+    if sched_dt is not None:
+        current = now_dt or datetime.now(timezone.utc)
+        if current >= sched_dt:
+            return "LIVE"
+    return "UPCOMING"
 
 
 def utc_now() -> str:
@@ -236,14 +274,10 @@ class CampusArenaStore:
                         title TEXT NOT NULL,
                         team_a TEXT NOT NULL,
                         team_b TEXT NOT NULL,
-                        score_a TEXT NOT NULL DEFAULT '0',
-                        score_b TEXT NOT NULL DEFAULT '0',
                         status TEXT NOT NULL DEFAULT 'UPCOMING',
-                        period_info TEXT NOT NULL DEFAULT '',
                         venue TEXT NOT NULL DEFAULT '',
-                        start_time TEXT NOT NULL DEFAULT '',
-                        commentary TEXT NOT NULL DEFAULT '',
-                        player_stats_json TEXT NOT NULL DEFAULT '[]',
+                        scheduled_at TEXT NOT NULL DEFAULT '',
+                        ended_at TEXT NOT NULL DEFAULT '',
                         updated_at TEXT NOT NULL
                     );
 
@@ -441,8 +475,72 @@ class CampusArenaStore:
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
 
+        match_cols = {r["name"] for r in conn.execute("PRAGMA table_info(matches)").fetchall()}
+        if "score_a" in match_cols or "scheduled_at" not in match_cols or "ended_at" not in match_cols:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    CREATE TABLE matches_new (
+                        id TEXT PRIMARY KEY,
+                        sport TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        team_a TEXT NOT NULL,
+                        team_b TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'UPCOMING',
+                        venue TEXT NOT NULL DEFAULT '',
+                        scheduled_at TEXT NOT NULL DEFAULT '',
+                        ended_at TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                rows = conn.execute("SELECT * FROM matches").fetchall()
+                for r in rows:
+                    norm_status = _normalize_match_status(r["status"])
+                    if norm_status not in ALLOWED_MATCH_STATUSES:
+                        norm_status = "UPCOMING"
+                    sched_raw = r["scheduled_at"] if "scheduled_at" in match_cols else ""
+                    if not sched_raw and "start_time" in match_cols and r["start_time"]:
+                        parsed = _parse_iso_datetime(r["start_time"])
+                        if parsed:
+                            sched_raw = parsed.isoformat()
+                    ended_raw = (
+                        r["ended_at"]
+                        if "ended_at" in match_cols
+                        else (r["updated_at"] if norm_status == "PAST" else "")
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO matches_new (
+                            id, sport, title, team_a, team_b, status,
+                            venue, scheduled_at, ended_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            r["id"],
+                            r["sport"],
+                            r["title"],
+                            r["team_a"],
+                            r["team_b"],
+                            norm_status,
+                            r["venue"] or "",
+                            sched_raw or "",
+                            ended_raw or "",
+                            r["updated_at"],
+                        ),
+                    )
+                conn.execute("DROP TABLE matches")
+                conn.execute("ALTER TABLE matches_new RENAME TO matches")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+
     def _seed_initial_data(self) -> None:
-        with self.db_lock:
             conn = self._connect()
             try:
                 now = utc_now()
@@ -537,6 +635,7 @@ class CampusArenaStore:
                             ),
                         )
 
+                now_dt = datetime.now(timezone.utc).replace(microsecond=0)
                 matches_seed = [
                     (
                         "mat_cricket_1",
@@ -544,18 +643,10 @@ class CampusArenaStore:
                         "Inter-Hostel T20 Semi-Final",
                         "Nilgiri Strikers",
                         "Vindhya Royals",
-                        "156/4 (18.2)",
-                        "134/5 (16.4)",
                         "LIVE",
-                        "2nd Inn · Need 23 off 20 balls",
                         "Main Oval Ground",
-                        "19:30 IST",
-                        "Vindhya cruising at 8.1 RPO, but Nilgiri saved 2 overs of express pace.",
-                        json.dumps([
-                            {"player": "V. Deshmukh", "team": "Nilgiri Strikers", "stat": "68* (41)", "note": "5 fours · 3 sixes"},
-                            {"player": "R. Malhotra", "team": "Vindhya Royals", "stat": "49 (32)", "note": "On strike"},
-                            {"player": "S. Iyer", "team": "Nilgiri Strikers", "stat": "2/19 (3.0)", "note": "1.2 ov left"},
-                        ]),
+                        (now_dt - timedelta(minutes=45)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_football_1",
@@ -563,17 +654,10 @@ class CampusArenaStore:
                         "Dean's Cup Quarter-Final",
                         "Mech United",
                         "CS Rovers",
-                        "2",
-                        "1",
                         "LIVE",
-                        "74' · 2nd Half",
                         "Central Turf Pitch",
-                        "Live Now",
-                        "CS Rovers pressing high with 3 corners in the last 6 minutes.",
-                        json.dumps([
-                            {"player": "A. Chhetri", "team": "Mech United", "stat": "2 Goals", "note": "19', 58'"},
-                            {"player": "N. Joseph", "team": "CS Rovers", "stat": "1 Goal · 4 SOT", "note": "41' volley"},
-                        ]),
+                        (now_dt - timedelta(minutes=30)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_badminton_1",
@@ -581,17 +665,10 @@ class CampusArenaStore:
                         "Men's Singles Championship",
                         "Rohan Verma",
                         "Kabir Nair",
-                        "1 (18)",
-                        "1 (16)",
                         "LIVE",
-                        "Decider Set 3 · 18-16",
                         "SAC Indoor Court 1",
-                        "Live Now",
-                        "Long baseline rallies — Kabir testing Rohan's backhand corner.",
-                        json.dumps([
-                            {"player": "Rohan Verma", "team": "CSE '26", "stat": "14 Smashes", "note": "72% net win"},
-                            {"player": "Kabir Nair", "team": "ECE '25", "stat": "11 Winners", "note": "4 net kills"},
-                        ]),
+                        (now_dt - timedelta(minutes=20)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_carrom_1",
@@ -599,17 +676,10 @@ class CampusArenaStore:
                         "Board Masters Knockout",
                         "Hostel 4 Aces",
                         "Hostel 7 Kings",
-                        "18",
-                        "14",
                         "LIVE",
-                        "Board 6 of 8",
                         "Common Room Hall B",
-                        "Live Now",
-                        "Hostel 4 pocketed the Queen + cover in Board 5.",
-                        json.dumps([
-                            {"player": "P. Joshi", "team": "Hostel 4 Aces", "stat": "2 Queens", "note": "1 White Slam"},
-                            {"player": "M. Tiwari", "team": "Hostel 7 Kings", "stat": "11 Coins", "note": "92% cut accuracy"},
-                        ]),
+                        (now_dt - timedelta(minutes=15)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_chess_1",
@@ -617,17 +687,10 @@ class CampusArenaStore:
                         "Rapid Open — Board 1",
                         "Ananya Iyer (2140)",
                         "Siddharth Rao (2095)",
-                        "0.5",
-                        "0.5",
                         "LIVE",
-                        "Move 34 · 04:12 vs 03:48",
                         "Seminar Hall 204",
-                        "Round 5",
-                        "Sicilian Najdorf rook-and-bishop endgame.",
-                        json.dumps([
-                            {"player": "Ananya Iyer", "team": "White", "stat": "+0.6 eval", "note": "Passed d-pawn"},
-                            {"player": "Siddharth Rao", "team": "Black", "stat": "03:48 clock", "note": "Active rook"},
-                        ]),
+                        (now_dt - timedelta(minutes=10)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_khokho_1",
@@ -635,17 +698,10 @@ class CampusArenaStore:
                         "Floodlight Semis",
                         "Civil Titans",
                         "ECE Panthers",
-                        "0",
-                        "0",
                         "UPCOMING",
-                        "Starts in 45 mins",
                         "Red Clay Arena",
-                        "21:00 IST",
-                        "Both squads undefeated through group stage.",
-                        json.dumps([
-                            {"player": "T. Pawar", "team": "Civil Titans", "stat": "11 Touches", "note": "Tournament avg 3.2"},
-                            {"player": "K. Reddy", "team": "ECE Panthers", "stat": "4m 18s", "note": "Best defender run"},
-                        ]),
+                        (now_dt + timedelta(minutes=45)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_volleyball_1",
@@ -653,17 +709,10 @@ class CampusArenaStore:
                         "Quad Court Clash",
                         "BioTech Spikers",
                         "Aero Falcons",
-                        "2 (21)",
-                        "1 (19)",
-                        "LIVE",
-                        "Set 4 · 21-19",
+                        "UPCOMING",
                         "North Quad Court",
-                        "Live Now",
-                        "BioTech 4 points away from sealing the best-of-5.",
-                        json.dumps([
-                            {"player": "D. Gill", "team": "BioTech Spikers", "stat": "16 Kills", "note": "5 Blocks"},
-                            {"player": "H. Bansal", "team": "Aero Falcons", "stat": "14 Kills", "note": "3 Aces"},
-                        ]),
+                        (now_dt + timedelta(hours=2)).isoformat(),
+                        "",
                     ),
                     (
                         "mat_tt_1",
@@ -671,27 +720,19 @@ class CampusArenaStore:
                         "Auditorium Women's Final",
                         "Meera Sen",
                         "Tanya Bose",
-                        "3",
-                        "2",
-                        "COMPLETED",
-                        "Final · 11-9 in 5th",
+                        "PAST",
                         "Old Auditorium Stage",
-                        "Completed",
-                        "Meera rallied from 6-9 down in the decider.",
-                        json.dumps([
-                            {"player": "Meera Sen", "team": "Winner", "stat": "3-2 (11-9)", "note": "78% 3rd-ball attack"},
-                            {"player": "Tanya Bose", "team": "Runner-up", "stat": "2-3", "note": "4 edge saves"},
-                        ]),
+                        (now_dt - timedelta(hours=3)).isoformat(),
+                        (now_dt - timedelta(hours=1)).isoformat(),
                     ),
                 ]
                 for row in matches_seed:
                     conn.execute(
                         """
                         INSERT INTO matches (
-                            id, sport, title, team_a, team_b, score_a, score_b,
-                            status, period_info, venue, start_time, commentary,
-                            player_stats_json, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            id, sport, title, team_a, team_b, status,
+                            venue, scheduled_at, ended_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (*row, now),
                     )
@@ -868,27 +909,57 @@ class CampusArenaStore:
             "best_streak": row["best_streak"],
         }
 
-    def _serialize_match(self, row: sqlite3.Row) -> dict[str, Any]:
-        try:
-            stats = json.loads(row["player_stats_json"] or "[]")
-        except json.JSONDecodeError:
-            stats = []
+    def _serialize_match(self, row: sqlite3.Row, now_dt: datetime | None = None) -> dict[str, Any]:
+        scheduled_at = row["scheduled_at"] or ""
+        status = _resolve_match_status(row["status"], scheduled_at, now_dt=now_dt)
         return {
             "id": row["id"],
             "sport": row["sport"],
             "title": row["title"],
             "team_a": row["team_a"],
             "team_b": row["team_b"],
-            "score_a": row["score_a"],
-            "score_b": row["score_b"],
-            "status": row["status"],
-            "period_info": row["period_info"],
+            "status": status,
             "venue": row["venue"],
-            "start_time": row["start_time"],
-            "commentary": row["commentary"],
-            "player_stats": stats,
+            "scheduled_at": scheduled_at,
+            "ended_at": row["ended_at"] or "",
             "updated_at": row["updated_at"],
         }
+
+    def _sync_due_matches_in_conn(self, conn: sqlite3.Connection, now_dt: datetime | None = None) -> list[str]:
+        """Promote UPCOMING matches whose scheduled_at <= now to LIVE. Never auto-ends LIVE matches."""
+        current = now_dt or datetime.now(timezone.utc).replace(microsecond=0)
+        now_iso = current.isoformat()
+        upcoming_rows = conn.execute(
+            "SELECT id, status, scheduled_at FROM matches WHERE status = 'UPCOMING' AND scheduled_at != ''"
+        ).fetchall()
+        due_ids: list[str] = []
+        for r in upcoming_rows:
+            if _resolve_match_status(r["status"], r["scheduled_at"], now_dt=current) == "LIVE":
+                due_ids.append(r["id"])
+        if due_ids:
+            for mid in due_ids:
+                conn.execute(
+                    "UPDATE matches SET status = 'LIVE', updated_at = ? WHERE id = ? AND status = 'UPCOMING'",
+                    (now_iso, mid),
+                )
+        return due_ids
+
+    def sync_due_matches(self) -> list[str]:
+        """Check scheduled UPCOMING matches and publish SSE if any auto-transition to LIVE."""
+        with self.db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                due_ids = self._sync_due_matches_in_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+        if due_ids:
+            self.broadcaster.publish("match_update", {"match_ids": due_ids, "auto_live": True})
+        return due_ids
 
     @staticmethod
     def _normalize_options(raw_options: Any) -> list[str]:
@@ -1223,15 +1294,18 @@ class CampusArenaStore:
         return self._serialize_user(row)
 
     def get_state_snapshot(self, current_user_id: str | None = None, include_operator: bool = False) -> dict[str, Any]:
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         with self.db_lock:
             conn = self._connect()
             try:
+                due_ids = self._sync_due_matches_in_conn(conn, now_dt=now_dt)
                 matches = [
-                    self._serialize_match(r)
+                    self._serialize_match(r, now_dt=now_dt)
                     for r in conn.execute(
                         """
                         SELECT * FROM matches
-                        ORDER BY CASE status WHEN 'LIVE' THEN 0 WHEN 'BREAK' THEN 1 WHEN 'UPCOMING' THEN 2 ELSE 3 END,
+                        ORDER BY CASE status WHEN 'LIVE' THEN 0 WHEN 'UPCOMING' THEN 1 ELSE 2 END,
+                                 CASE WHEN status = 'UPCOMING' AND scheduled_at != '' THEN scheduled_at ELSE '' END ASC,
                                  updated_at DESC
                         """
                     ).fetchall()
@@ -1537,15 +1611,25 @@ class CampusArenaStore:
         team_b = (data.get("team_b") or "").strip()
         if not title or not team_a or not team_b:
             raise ValueError("Title, Team A, and Team B are required.")
-        status = (data.get("status") or "UPCOMING").upper()
-        if status not in ALLOWED_MATCH_STATUSES:
+
+        raw_sched = str(data.get("scheduled_at") or "").strip()
+        scheduled_at = ""
+        if raw_sched:
+            parsed_sched = _parse_iso_datetime(raw_sched)
+            if parsed_sched is None:
+                raise ValueError("Invalid scheduled date/time format.")
+            scheduled_at = parsed_sched.isoformat()
+
+        raw_status = _normalize_match_status(data.get("status") or "UPCOMING")
+        if raw_status not in ALLOWED_MATCH_STATUSES:
             raise ValueError("Invalid match status.")
 
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now = now_dt.isoformat()
+        status = _resolve_match_status(raw_status, scheduled_at, now_dt=now_dt)
+        ended_at = now if status == "PAST" else ""
+
         mid = f"mat_{secrets.token_hex(6)}"
-        now = utc_now()
-        player_stats = data.get("player_stats", [])
-        if not isinstance(player_stats, list):
-            player_stats = []
 
         with self.db_lock:
             conn = self._connect()
@@ -1555,10 +1639,9 @@ class CampusArenaStore:
                 conn.execute(
                     """
                     INSERT INTO matches (
-                        id, sport, title, team_a, team_b, score_a, score_b,
-                        status, period_info, venue, start_time, commentary,
-                        player_stats_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, sport, title, team_a, team_b, status,
+                        venue, scheduled_at, ended_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mid,
@@ -1566,18 +1649,21 @@ class CampusArenaStore:
                         title,
                         team_a,
                         team_b,
-                        str(data.get("score_a", "0")),
-                        str(data.get("score_b", "0")),
                         status,
-                        str(data.get("period_info", "")),
-                        str(data.get("venue", "")),
-                        str(data.get("start_time", "")),
-                        str(data.get("commentary", "")),
-                        json.dumps(player_stats),
+                        str(data.get("venue", "")).strip(),
+                        scheduled_at,
+                        ended_at,
                         now,
                     ),
                 )
-                self._log_audit(conn, actor_id, "CREATE_MATCH", "match", mid, {"title": title, "sport": sport})
+                self._log_audit(
+                    conn,
+                    actor_id,
+                    "CREATE_MATCH",
+                    "match",
+                    mid,
+                    {"title": title, "sport": sport, "status": status, "scheduled_at": scheduled_at},
+                )
                 row = conn.execute("SELECT * FROM matches WHERE id = ?", (mid,)).fetchone()
                 conn.execute("COMMIT")
             except Exception:
@@ -1586,12 +1672,13 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
-        match = self._serialize_match(row)
+        match = self._serialize_match(row, now_dt=now_dt)
         self.broadcaster.publish("match_update", {"match_id": mid})
         return match
 
     def update_match(self, actor_id: str, match_id: str, data: dict[str, Any]) -> dict[str, Any]:
-        now = utc_now()
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now = now_dt.isoformat()
         with self.db_lock:
             conn = self._connect()
             try:
@@ -1604,14 +1691,31 @@ class CampusArenaStore:
                 sport = data.get("sport", existing["sport"])
                 if sport not in SUPPORTED_SPORTS:
                     raise ValueError("Unsupported sport.")
-                status = (data.get("status", existing["status"])).upper()
-                if status not in ALLOWED_MATCH_STATUSES:
-                    raise ValueError("Invalid match status.")
 
-                if "player_stats" in data and data["player_stats"] is not None:
-                    stats_json = json.dumps(data["player_stats"] if isinstance(data["player_stats"], list) else [])
+                if "scheduled_at" in data and data["scheduled_at"] is not None:
+                    raw_sched = str(data["scheduled_at"]).strip()
+                    if raw_sched:
+                        parsed_sched = _parse_iso_datetime(raw_sched)
+                        if parsed_sched is None:
+                            raise ValueError("Invalid scheduled date/time format.")
+                        scheduled_at = parsed_sched.isoformat()
+                    else:
+                        scheduled_at = ""
                 else:
-                    stats_json = existing["player_stats_json"]
+                    scheduled_at = existing["scheduled_at"] or ""
+
+                if "status" in data and data["status"] is not None:
+                    requested_status = _normalize_match_status(data["status"])
+                    if requested_status not in ALLOWED_MATCH_STATUSES:
+                        raise ValueError("Invalid match status.")
+                else:
+                    requested_status = _normalize_match_status(existing["status"])
+
+                status = _resolve_match_status(requested_status, scheduled_at, now_dt=now_dt)
+                if status == "PAST":
+                    ended_at = existing["ended_at"] or now
+                else:
+                    ended_at = ""
 
                 new_title = str(data["title"]).strip() if data.get("title") is not None else existing["title"]
                 new_team_a = str(data["team_a"]).strip() if data.get("team_a") is not None else existing["team_a"]
@@ -1619,12 +1723,13 @@ class CampusArenaStore:
                 if not new_title or not new_team_a or not new_team_b:
                     raise ValueError("Title, Team A, and Team B cannot be empty.")
 
+                new_venue = str(data["venue"]).strip() if data.get("venue") is not None else existing["venue"]
+
                 conn.execute(
                     """
                     UPDATE matches
                     SET sport = ?, title = ?, team_a = ?, team_b = ?,
-                        score_a = ?, score_b = ?, status = ?, period_info = ?,
-                        venue = ?, start_time = ?, commentary = ?, player_stats_json = ?,
+                        status = ?, venue = ?, scheduled_at = ?, ended_at = ?,
                         updated_at = ?
                     WHERE id = ?
                     """,
@@ -1633,14 +1738,10 @@ class CampusArenaStore:
                         new_title,
                         new_team_a,
                         new_team_b,
-                        str(data["score_a"]) if data.get("score_a") is not None else existing["score_a"],
-                        str(data["score_b"]) if data.get("score_b") is not None else existing["score_b"],
                         status,
-                        str(data["period_info"]) if data.get("period_info") is not None else existing["period_info"],
-                        str(data["venue"]) if data.get("venue") is not None else existing["venue"],
-                        str(data["start_time"]) if data.get("start_time") is not None else existing["start_time"],
-                        str(data["commentary"]) if data.get("commentary") is not None else existing["commentary"],
-                        stats_json,
+                        new_venue,
+                        scheduled_at,
+                        ended_at,
                         now,
                         match_id,
                     ),
@@ -1648,14 +1749,10 @@ class CampusArenaStore:
                 self._log_audit(
                     conn,
                     actor_id,
-                    "UPDATE_MATCH_SCORE",
+                    "END_MATCH" if status == "PAST" and existing["status"] != "PAST" else "UPDATE_MATCH",
                     "match",
                     match_id,
-                    {
-                        "score_a": str(data.get("score_a", existing["score_a"])),
-                        "score_b": str(data.get("score_b", existing["score_b"])),
-                        "status": status,
-                    },
+                    {"status": status, "scheduled_at": scheduled_at},
                 )
                 row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
                 conn.execute("COMMIT")
@@ -1665,9 +1762,12 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
-        match = self._serialize_match(row)
+        match = self._serialize_match(row, now_dt=now_dt)
         self.broadcaster.publish("match_update", {"match_id": match_id})
         return match
+
+    def end_match(self, actor_id: str, match_id: str) -> dict[str, Any]:
+        return self.update_match(actor_id, match_id, {"status": "PAST"})
 
     def create_market(self, actor_id: str, data: dict[str, Any]) -> dict[str, Any]:
         sport = data.get("sport", "")
