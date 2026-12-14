@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import sqlite3
 import threading
@@ -13,9 +15,10 @@ from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
 
 from backend.config import BASE_DIR, Settings, load_settings
 from backend.firebase_auth import FirebaseTokenVerifier
@@ -198,6 +201,29 @@ def create_app(
     app.state.settings = cfg
     app.state.store = store
 
+    def _compute_asset_version() -> str:
+        digest = hashlib.sha256()
+        for name in ("index.html", "admin.html", "styles.css", "app.js", "admin.js"):
+            fpath = FRONTEND_DIR / name
+            if fpath.exists():
+                digest.update(name.encode("utf-8"))
+                digest.update(fpath.read_bytes())
+        return digest.hexdigest()[:12]
+
+    asset_version = _compute_asset_version()
+
+    def _render_html_entry(filename: str) -> str:
+        raw = (FRONTEND_DIR / filename).read_text(encoding="utf-8")
+        meta_tag = f'  <meta name="app-version" content="{asset_version}" />\n</head>'
+        html = raw.replace("</head>", meta_tag, 1)
+        html = html.replace('href="/static/styles.css"', f'href="/static/styles.css?v={asset_version}"')
+        html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={asset_version}"')
+        html = html.replace('src="/static/admin.js"', f'src="/static/admin.js?v={asset_version}"')
+        return html
+
+    cached_index_html = _render_html_entry("index.html") if (FRONTEND_DIR / "index.html").exists() else ""
+    cached_admin_html = _render_html_entry("admin.html") if (FRONTEND_DIR / "admin.html").exists() else ""
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.allowed_origins,
@@ -205,6 +231,7 @@ def create_app(
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
+    app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=6)
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -218,7 +245,10 @@ def create_app(
         )
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         if path.startswith("/static/"):
-            response.headers.setdefault("Cache-Control", "no-cache")
+            if request.query_params.get("v") == asset_version:
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                response.headers.setdefault("Cache-Control", "no-cache")
         if not path.startswith("/api/docs"):
             response.headers.setdefault(
                 "Content-Security-Policy",
@@ -266,19 +296,19 @@ def create_app(
     # ---------- Page Routes ----------
 
     @app.get("/", include_in_schema=False)
-    def serve_public_home() -> FileResponse:
-        return FileResponse(str(FRONTEND_DIR / "index.html"), headers={"Cache-Control": "no-store"})
+    def serve_public_home() -> HTMLResponse:
+        return HTMLResponse(cached_index_html, headers={"Cache-Control": "no-store"})
 
     @app.get("/admin", include_in_schema=False)
     @app.get("/admin/", include_in_schema=False)
-    def serve_admin_portal() -> FileResponse:
-        return FileResponse(str(FRONTEND_DIR / "admin.html"), headers={"Cache-Control": "no-store"})
+    def serve_admin_portal() -> HTMLResponse:
+        return HTMLResponse(cached_admin_html, headers={"Cache-Control": "no-store"})
 
     # ---------- Public Config & State ----------
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "service": "GMC Hingoli Sports", "time": utc_now()}
+        return {"status": "ok", "service": "GMC Hingoli Sports", "app_version": asset_version, "time": utc_now()}
 
     @app.get("/api/public-config")
     def public_config() -> dict[str, Any]:
@@ -287,12 +317,15 @@ def create_app(
             "firebase_config": cfg.firebase_web_config,
             "allow_local_auth": False,
             "sports": SUPPORTED_SPORTS,
+            "app_version": asset_version,
         }
 
     @app.get("/api/state")
     def get_state(auth: tuple[str, str] | None = Depends(get_optional_auth)) -> dict[str, Any]:
         uid = auth[0] if auth else None
-        return store.get_state_snapshot(current_user_id=uid, include_operator=False)
+        snap = store.get_state_snapshot(current_user_id=uid, include_operator=False)
+        snap["app_version"] = asset_version
+        return snap
 
     @app.get("/api/events")
     async def sse_events(request: Request) -> StreamingResponse:
@@ -311,7 +344,7 @@ def create_app(
         async def event_stream():
             nonlocal sse_total
             try:
-                yield 'event: connected\ndata: {"ok":true}\n\n'
+                yield f'event: connected\ndata: {json.dumps({"ok": True, "app_version": asset_version})}\n\n'
                 while True:
                     if await request.is_disconnected():
                         break

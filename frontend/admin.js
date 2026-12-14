@@ -57,6 +57,7 @@ function fromLocalDatetimeInput(val) {
 }
 
 const admin = {
+  appVersion: document.querySelector('meta[name="app-version"]')?.content || "",
   token: localStorage.getItem("ca_admin_token") || "",
   config: { firebase_enabled: false, firebase_config: null },
   fbAuth: null,
@@ -244,10 +245,27 @@ const admin = {
     });
   },
 
+  checkAppVersion(serverVer) {
+    if (!this.appVersion || !serverVer || serverVer === this.appVersion) return false;
+    if (!document.getElementById("modalRoot").innerHTML && !this._reloadingForUpdate) {
+      this._reloadingForUpdate = true;
+      window.location.reload();
+    }
+    return true;
+  },
+
   connectSSE() {
     if (this.es) this.es.close();
     try {
       this.es = new EventSource("/api/events");
+      this.es.addEventListener("connected", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          this.checkAppVersion(payload.app_version);
+        } catch {
+          /* ignore */
+        }
+      });
       const onEvt = () => {
         if (this.token && !document.getElementById("modalRoot").innerHTML) {
           this.refresh();
@@ -371,7 +389,9 @@ const admin = {
 
   async loadConfig() {
     try {
-      this.config = await this.api("GET", "/api/public-config");
+      const cfg = await this.api("GET", "/api/public-config");
+      if (this.checkAppVersion(cfg.app_version)) return;
+      this.config = cfg;
     } catch (e) {
       console.warn("Config load error", e);
     }

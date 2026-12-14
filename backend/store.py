@@ -144,9 +144,15 @@ class CampusArenaStore:
         self.seed_demo_enabled = seed_demo
         self.db_lock = threading.RLock()
         self.broadcaster = EventBroadcaster()
+        self._public_cache: dict[str, Any] | None = None
+        self._public_version: int = 0
         self._init_schema()
         self._signing_secret = self._resolve_signing_secret()
         self._seed_initial_data()
+
+    def _invalidate_public_cache(self) -> None:
+        self._public_cache = None
+        self._public_version += 1
 
     def _resolve_signing_secret(self) -> str:
         configured = (self.settings.secret or "").strip()
@@ -347,8 +353,12 @@ class CampusArenaStore:
 
                     CREATE INDEX IF NOT EXISTS idx_predictions_market ON predictions(market_id);
                     CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id);
+                    CREATE INDEX IF NOT EXISTS idx_predictions_user_locked ON predictions(user_id, locked_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_predictions_status_user ON predictions(status, user_id);
                     CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id);
+                    CREATE INDEX IF NOT EXISTS idx_ledger_user_created ON ledger(user_id, created_at DESC);
                     CREATE INDEX IF NOT EXISTS idx_ledger_batch ON ledger(batch_id);
+                    CREATE INDEX IF NOT EXISTS idx_users_leaderboard ON users(role, is_test_user, points DESC, wins_count DESC, created_at ASC);
                     """
                 )
                 self._migrate_mcq_schema(conn)
@@ -539,6 +549,11 @@ class CampusArenaStore:
                 raise
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_user_locked ON predictions(user_id, locked_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_predictions_status_user ON predictions(status, user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ledger_user_created ON ledger(user_id, created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_users_leaderboard ON users(role, is_test_user, points DESC, wins_count DESC, created_at ASC)")
 
     def _seed_initial_data(self) -> None:
             conn = self._connect()
@@ -942,6 +957,7 @@ class CampusArenaStore:
                     "UPDATE matches SET status = 'LIVE', updated_at = ? WHERE id = ? AND status = 'UPCOMING'",
                     (now_iso, mid),
                 )
+            self._invalidate_public_cache()
         return due_ids
 
     def sync_due_matches(self) -> list[str]:
@@ -958,6 +974,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
         if due_ids:
+            self._invalidate_public_cache()
             self.broadcaster.publish("match_update", {"match_ids": due_ids, "auto_live": True})
         return due_ids
 
@@ -1174,6 +1191,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         user = self._serialize_user(row)
         if is_new:
             self.broadcaster.publish("leaderboard_update", {"user_id": user["id"]})
@@ -1290,94 +1308,135 @@ class CampusArenaStore:
                 raise
             finally:
                 conn.close()
+        self._invalidate_public_cache()
         self.broadcaster.publish("leaderboard_update", {"user_id": user_id})
         return self._serialize_user(row)
 
+    @staticmethod
+    def _compute_next_upcoming_ts(matches: list[dict[str, Any]]) -> float | None:
+        earliest: float | None = None
+        for m in matches:
+            if m.get("status") == "UPCOMING" and m.get("scheduled_at"):
+                dt = _parse_iso_datetime(m["scheduled_at"])
+                if dt is not None:
+                    ts = dt.timestamp()
+                    if earliest is None or ts < earliest:
+                        earliest = ts
+        return earliest
+
     def get_state_snapshot(self, current_user_id: str | None = None, include_operator: bool = False) -> dict[str, Any]:
         now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now_ts = now_dt.timestamp()
         with self.db_lock:
-            conn = self._connect()
-            try:
-                due_ids = self._sync_due_matches_in_conn(conn, now_dt=now_dt)
-                matches = [
-                    self._serialize_match(r, now_dt=now_dt)
-                    for r in conn.execute(
+            cached = self._public_cache
+            if cached is not None:
+                next_ts = cached.get("next_upcoming_ts")
+                if next_ts is not None and now_ts >= next_ts:
+                    self._invalidate_public_cache()
+                    cached = None
+
+            if cached is None:
+                conn = self._connect()
+                try:
+                    self._sync_due_matches_in_conn(conn, now_dt=now_dt)
+                    matches = [
+                        self._serialize_match(r, now_dt=now_dt)
+                        for r in conn.execute(
+                            """
+                            SELECT * FROM matches
+                            ORDER BY CASE status WHEN 'LIVE' THEN 0 WHEN 'UPCOMING' THEN 1 ELSE 2 END,
+                                     CASE WHEN status = 'UPCOMING' AND scheduled_at != '' THEN scheduled_at ELSE '' END ASC,
+                                     updated_at DESC
+                            """
+                        ).fetchall()
+                    ]
+                    counts_rows = conn.execute(
                         """
-                        SELECT * FROM matches
-                        ORDER BY CASE status WHEN 'LIVE' THEN 0 WHEN 'UPCOMING' THEN 1 ELSE 2 END,
-                                 CASE WHEN status = 'UPCOMING' AND scheduled_at != '' THEN scheduled_at ELSE '' END ASC,
-                                 updated_at DESC
+                        SELECT market_id, side, COUNT(*) AS cnt
+                        FROM predictions
+                        GROUP BY market_id, side
                         """
                     ).fetchall()
-                ]
-                counts_rows = conn.execute(
-                    """
-                    SELECT market_id, side, COUNT(*) AS cnt
-                    FROM predictions
-                    GROUP BY market_id, side
-                    """
-                ).fetchall()
-                counts_map: dict[str, dict[str, int]] = {}
-                for r in counts_rows:
-                    counts_map.setdefault(r["market_id"], {})[r["side"]] = int(r["cnt"])
+                    counts_map: dict[str, dict[str, int]] = {}
+                    for r in counts_rows:
+                        counts_map.setdefault(r["market_id"], {})[r["side"]] = int(r["cnt"])
 
-                markets = [
-                    self._serialize_market(r, counts_map.get(r["id"], {}))
-                    for r in conn.execute(
+                    markets = [
+                        self._serialize_market(r, counts_map.get(r["id"], {}))
+                        for r in conn.execute(
+                            """
+                            SELECT * FROM markets
+                            ORDER BY CASE status WHEN 'OPEN' THEN 0 WHEN 'LOCKED' THEN 1 WHEN 'SETTLED' THEN 2 ELSE 3 END,
+                                     updated_at DESC
+                            """
+                        ).fetchall()
+                    ]
+                    settled_rows = conn.execute(
                         """
-                        SELECT * FROM markets
-                        ORDER BY CASE status WHEN 'OPEN' THEN 0 WHEN 'LOCKED' THEN 1 WHEN 'SETTLED' THEN 2 ELSE 3 END,
-                                 updated_at DESC
+                        SELECT user_id, COUNT(*) AS cnt
+                        FROM predictions
+                        WHERE status IN ('WON', 'LOST')
+                        GROUP BY user_id
                         """
                     ).fetchall()
-                ]
-                settled_rows = conn.execute(
-                    """
-                    SELECT user_id, COUNT(*) AS cnt
-                    FROM predictions
-                    WHERE status IN ('WON', 'LOST')
-                    GROUP BY user_id
-                    """
-                ).fetchall()
-                settled_map = {r["user_id"]: int(r["cnt"]) for r in settled_rows}
+                    settled_map = {r["user_id"]: int(r["cnt"]) for r in settled_rows}
 
-                leaderboard_rows = conn.execute(
-                    """
-                    SELECT * FROM users
-                    WHERE role = 'student' AND is_test_user = 0
-                    ORDER BY points DESC, wins_count DESC, created_at ASC
-                    LIMIT 30
-                    """
-                ).fetchall()
-                leaderboard = [
-                    self._serialize_public_user(r, settled_map.get(r["id"], 0))
-                    for r in leaderboard_rows
-                ]
-                house_rows = conn.execute(
-                    """
-                    SELECT house, ROUND(SUM(points), 2) AS points, COUNT(*) AS count
-                    FROM users
-                    WHERE role = 'student' AND is_test_user = 0
-                    GROUP BY house
-                    ORDER BY points DESC, count DESC, house ASC
-                    """
-                ).fetchall()
-                house_standings = [
-                    {
-                        "house": r["house"],
-                        "points": round_pts(r["points"] or 0.0),
-                        "count": int(r["count"]),
+                    leaderboard_rows = conn.execute(
+                        """
+                        SELECT * FROM users
+                        WHERE role = 'student' AND is_test_user = 0
+                        ORDER BY points DESC, wins_count DESC, created_at ASC
+                        LIMIT 30
+                        """
+                    ).fetchall()
+                    leaderboard = [
+                        self._serialize_public_user(r, settled_map.get(r["id"], 0))
+                        for r in leaderboard_rows
+                    ]
+                    house_rows = conn.execute(
+                        """
+                        SELECT house, ROUND(SUM(points), 2) AS points, COUNT(*) AS count
+                        FROM users
+                        WHERE role = 'student' AND is_test_user = 0
+                        GROUP BY house
+                        ORDER BY points DESC, count DESC, house ASC
+                        """
+                    ).fetchall()
+                    house_standings = [
+                        {
+                            "house": r["house"],
+                            "points": round_pts(r["points"] or 0.0),
+                            "count": int(r["count"]),
+                        }
+                        for r in house_rows
+                    ]
+                    cached = {
+                        "matches": matches,
+                        "markets": markets,
+                        "leaderboard": leaderboard,
+                        "house_standings": house_standings,
+                        "settled_map": settled_map,
+                        "next_upcoming_ts": self._compute_next_upcoming_ts(matches),
                     }
-                    for r in house_rows
-                ]
+                    self._public_cache = cached
+                finally:
+                    conn.close()
+            else:
+                matches = cached["matches"]
+                markets = cached["markets"]
+                leaderboard = cached["leaderboard"]
+                house_standings = cached["house_standings"]
+                settled_map = cached["settled_map"]
 
-                user_data = None
-                user_rank: int | None = None
-                user_predictions: list[dict[str, Any]] = []
-                user_ledger: list[dict[str, Any]] = []
-                operator_data: dict[str, Any] | None = None
+            user_data = None
+            user_rank: int | None = None
+            user_predictions: list[dict[str, Any]] = []
+            user_ledger: list[dict[str, Any]] = []
+            operator_data: dict[str, Any] | None = None
 
-                if current_user_id:
+            if current_user_id:
+                conn = self._connect()
+                try:
                     urow = conn.execute("SELECT * FROM users WHERE id = ?", (current_user_id,)).fetchone()
                     if urow:
                         user_data = self._serialize_user(urow, settled_map.get(urow["id"], 0))
@@ -1529,8 +1588,8 @@ class CampusArenaStore:
                                 "predictions": all_preds,
                                 "audit_logs": audits,
                             }
-            finally:
-                conn.close()
+                finally:
+                    conn.close()
 
         result: dict[str, Any] = {
             "sports": SUPPORTED_SPORTS,
@@ -1547,6 +1606,14 @@ class CampusArenaStore:
         if include_operator:
             result["operator"] = operator_data
         return result
+
+    @staticmethod
+    def _market_counts(conn: sqlite3.Connection, market_id: str) -> dict[str, int]:
+        rows = conn.execute(
+            "SELECT side, COUNT(*) AS cnt FROM predictions WHERE market_id = ? GROUP BY side",
+            (market_id,),
+        ).fetchall()
+        return {r["side"]: int(r["cnt"]) for r in rows}
 
     def place_prediction(self, user_id: str, market_id: str, side: str, stake_raw: float | int) -> dict[str, Any]:
         raw_side = (side or "").strip()
@@ -1637,6 +1704,7 @@ class CampusArenaStore:
                 pred_row = conn.execute("SELECT * FROM predictions WHERE id = ?", (pred_id,)).fetchone()
                 market_row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
                 user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+                m_counts = self._market_counts(conn, market_id)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1644,10 +1712,15 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
-        self.broadcaster.publish("market_update", {"market_id": market_id})
+        self._invalidate_public_cache()
+        serialized_market = self._serialize_market(market_row, m_counts)
+        self.broadcaster.publish(
+            "market_update",
+            {"market_id": market_id, "user_id": user_id, "market": serialized_market},
+        )
         return {
             "prediction": dict(pred_row),
-            "market": self._serialize_market(market_row),
+            "market": serialized_market,
             "user": self._serialize_user(user_row),
         }
 
@@ -1727,8 +1800,9 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         match = self._serialize_match(row, now_dt=now_dt)
-        self.broadcaster.publish("match_update", {"match_id": mid})
+        self.broadcaster.publish("match_update", {"match_id": mid, "match": match})
         return match
 
     def update_match(self, actor_id: str, match_id: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -1817,8 +1891,9 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         match = self._serialize_match(row, now_dt=now_dt)
-        self.broadcaster.publish("match_update", {"match_id": match_id})
+        self.broadcaster.publish("match_update", {"match_id": match_id, "match": match})
         return match
 
     def end_match(self, actor_id: str, match_id: str) -> dict[str, Any]:
@@ -1883,8 +1958,9 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         market = self._serialize_market(row)
-        self.broadcaster.publish("market_update", {"market_id": mk_id})
+        self.broadcaster.publish("market_update", {"market_id": mk_id, "market": market})
         return market
 
     def set_market_lock(self, actor_id: str, market_id: str, lock: bool) -> dict[str, Any]:
@@ -1913,6 +1989,7 @@ class CampusArenaStore:
                     {"from": market["status"], "to": target_status},
                 )
                 row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                m_counts = self._market_counts(conn, market_id)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1920,8 +1997,10 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
-        self.broadcaster.publish("market_update", {"market_id": market_id})
-        return self._serialize_market(row)
+        self._invalidate_public_cache()
+        market_payload = self._serialize_market(row, m_counts)
+        self.broadcaster.publish("market_update", {"market_id": market_id, "market": market_payload})
+        return market_payload
 
     def edit_market(
         self,
@@ -1989,14 +2068,17 @@ class CampusArenaStore:
                     )
                 self._log_audit(conn, actor_id, "EDIT_MARKET", "market", market_id, {"question": question})
                 row = conn.execute("SELECT * FROM markets WHERE id = ?", (market_id,)).fetchone()
+                m_counts = self._market_counts(conn, market_id)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
-        self.broadcaster.publish("market_update", {"market_id": market_id})
-        return self._serialize_market(row)
+        self._invalidate_public_cache()
+        market_payload = self._serialize_market(row, m_counts)
+        self.broadcaster.publish("market_update", {"market_id": market_id, "market": market_payload})
+        return market_payload
 
     @staticmethod
     def _recompute_user_streaks(conn: sqlite3.Connection, user_id: str) -> None:
@@ -2260,6 +2342,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         self.broadcaster.publish(
             "market_update",
             {
@@ -2391,6 +2474,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         self.broadcaster.publish("market_update", {"market_id": market_id, "reversed": True})
         return {
             "market": self._serialize_market(row),
@@ -2460,6 +2544,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         self.broadcaster.publish("leaderboard_update", {"user_id": target_user_id})
         return self._serialize_user(updated)
 
@@ -2492,6 +2577,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         self.broadcaster.publish("leaderboard_update", {"user_id": target_user_id})
         return self._serialize_user(updated)
 
@@ -2572,6 +2658,7 @@ class CampusArenaStore:
             finally:
                 conn.close()
 
+        self._invalidate_public_cache()
         self.broadcaster.publish("leaderboard_update", {"deleted_user_id": target_user_id})
         for mid in affected_markets:
             self.broadcaster.publish("market_update", {"market_id": mid})

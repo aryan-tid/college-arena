@@ -1020,6 +1020,55 @@ class CampusArenaFastApiTests(unittest.TestCase):
         self.assertIn("renderSlipDetailHtml", app_js)
         self.assertIn("renderLedgerDetailHtml", app_js)
 
+    def test_performance_caching_versioning_gzip_and_fast_fonts(self) -> None:
+        # 1. HTML entry injects app-version meta + ?v=<hash> and serves no-store + fast fonts
+        r_home = self.client.get("/")
+        self.assertEqual(r_home.status_code, 200)
+        self.assertEqual(r_home.headers.get("cache-control"), "no-store")
+        cfg = self.client.get("/api/public-config").json()
+        ver = cfg.get("app_version")
+        self.assertTrue(ver and len(ver) == 12)
+        self.assertIn(f'<meta name="app-version" content="{ver}" />', r_home.text)
+        self.assertIn(f'/static/styles.css?v={ver}', r_home.text)
+        self.assertIn(f'/static/app.js?v={ver}', r_home.text)
+        self.assertIn("Outfit", r_home.text)
+        self.assertIn("Inter", r_home.text)
+        self.assertNotIn("Fraunces", r_home.text)
+
+        # 2. Versioned static assets are immutable; unversioned fallback stays no-cache
+        r_ver_js = self.client.get(f"/static/app.js?v={ver}")
+        self.assertEqual(r_ver_js.status_code, 200)
+        self.assertEqual(r_ver_js.headers.get("cache-control"), "public, max-age=31536000, immutable")
+        self.assertIn("ca_cached_state_v2", r_ver_js.text)
+        self.assertIn("checkAppVersion", r_ver_js.text)
+        self.assertIn("applyMarketDelta", r_ver_js.text)
+        self.assertIn("ensureFirebaseReady", r_ver_js.text)
+
+        # 3. GZip middleware compresses large JSON payloads cleanly
+        r_state = self.client.get("/api/state", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(r_state.status_code, 200)
+        self.assertEqual(r_state.headers.get("content-encoding"), "gzip")
+        st1 = r_state.json()
+        self.assertEqual(st1["app_version"], ver)
+
+        # 4. Public cache warms and invalidates immediately on bet placement
+        store = self.app.state.store
+        self.assertIsNotNone(store._public_cache)
+        priya = self.client.post("/api/auth/firebase", json={"id_token": "good-google-token-priya"}).json()
+        open_mkt = next(m for m in st1["markets"] if m["status"] == "OPEN")
+        first_opt = open_mkt["options"][0]["label"]
+        before_total = open_mkt["total_pool"]
+        res_bet = self.client.post(
+            "/api/predictions",
+            json={"market_id": open_mkt["id"], "side": first_opt, "stake": 100},
+            headers={"Authorization": f"Bearer {priya['token']}"},
+        )
+        self.assertEqual(res_bet.status_code, 201)
+        self.assertEqual(res_bet.json()["market"]["total_pool"], before_total + 100)
+        st2 = self.client.get("/api/state").json()
+        updated_mkt = next(m for m in st2["markets"] if m["id"] == open_mkt["id"])
+        self.assertEqual(updated_mkt["total_pool"], before_total + 100)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

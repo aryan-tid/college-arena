@@ -93,7 +93,11 @@ function coinSvg(size = 16) {
   </svg>`;
 }
 
+const CACHE_STATE_KEY = "ca_cached_state_v2";
+const CACHE_CFG_KEY = "ca_cached_cfg_v2";
+
 const app = {
+  appVersion: document.querySelector('meta[name="app-version"]')?.content || "",
   token: localStorage.getItem("ca_student_token") || "",
   config: { firebase_enabled: false, firebase_config: null, allow_local_auth: true },
   fbAuth: null,
@@ -120,8 +124,78 @@ const app = {
   sseConnectedOnce: false,
   _refreshSeq: 0,
   _appliedRefreshSeq: 0,
+  _refreshTimer: null,
+  _lastSyncAt: 0,
+  _reloadingForUpdate: false,
   _lastStateSig: "",
   _googleSignInPending: false,
+
+  hydrateFromLocalCache() {
+    try {
+      const rawCfg = localStorage.getItem(CACHE_CFG_KEY);
+      if (rawCfg) {
+        const parsedCfg = JSON.parse(rawCfg);
+        if (parsedCfg && (!this.appVersion || !parsedCfg.app_version || parsedCfg.app_version === this.appVersion)) {
+          this.config = parsedCfg;
+        }
+      }
+      const rawState = localStorage.getItem(CACHE_STATE_KEY);
+      if (!rawState) return false;
+      const parsed = JSON.parse(rawState);
+      if (!parsed || !parsed.state) return false;
+      if (this.appVersion && parsed.app_version && parsed.app_version !== this.appVersion) {
+        localStorage.removeItem(CACHE_STATE_KEY);
+        return false;
+      }
+      if (Boolean(parsed.hasAuth) !== Boolean(this.token)) {
+        localStorage.removeItem(CACHE_STATE_KEY);
+        return false;
+      }
+      this.state = parsed.state;
+      this._lastStateSig = JSON.stringify(parsed.state);
+      if (parsed.state.user) {
+        this.lastBalance = parsed.state.user.points;
+        const map = {};
+        for (const p of parsed.state.user_predictions || []) map[p.id] = p.status;
+        this.knownPredStatus = map;
+      }
+      return Boolean(this.state.matches?.length || this.state.markets?.length || this.state.user);
+    } catch {
+      return false;
+    }
+  },
+
+  saveStateToLocalCache(snap) {
+    try {
+      localStorage.setItem(CACHE_STATE_KEY, JSON.stringify({
+        app_version: this.appVersion || snap.app_version || "",
+        hasAuth: Boolean(this.token),
+        savedAt: Date.now(),
+        state: snap,
+      }));
+    } catch {
+      /* ignore storage quota errors */
+    }
+  },
+
+  clearLocalCache(includeConfig = false) {
+    try {
+      localStorage.removeItem(CACHE_STATE_KEY);
+      if (includeConfig) localStorage.removeItem(CACHE_CFG_KEY);
+    } catch {
+      /* ignore */
+    }
+  },
+
+  checkAppVersion(serverVer) {
+    if (!this.appVersion || !serverVer || serverVer === this.appVersion) return false;
+    this.clearLocalCache(true);
+    if (!this.isSubmittingSlip && !this._reloadingForUpdate) {
+      this._reloadingForUpdate = true;
+      window.location.reload();
+    }
+    return true;
+  },
 
   async init() {
     this.applyTheme(localStorage.getItem("ca_theme") || "paper");
@@ -133,13 +207,19 @@ const app = {
       this.buildHash()
     );
     this.syncNavHighlight();
+    const hadCached = this.hydrateFromLocalCache();
+    if (hadCached) {
+      this.render();
+      this.scrollToHighlightedPoll();
+    }
     this.connectSSE();
 
     const cfgTask = this.loadConfig().then(() => {
-      if (this.state.matches.length || this.state.markets.length) {
-        this.render();
-      }
-      if (this.config.firebase_enabled) {
+      if (hadCached) this.renderHeaderRight();
+      const pendingRedirect = (() => {
+        try { return sessionStorage.getItem("ca_fb_redirect") === "1"; } catch { return false; }
+      })();
+      if (pendingRedirect && this.config.firebase_enabled) {
         this.fbInitPromise = this.initFirebase();
         return this.fbInitPromise;
       }
@@ -164,6 +244,16 @@ const app = {
   },
 
   bindGlobalEvents() {
+    window.addEventListener("pageshow", (ev) => {
+      if (ev.persisted) this.scheduleRefresh(80);
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && Date.now() - this._lastSyncAt > 15000) {
+        this.scheduleRefresh(120);
+      }
+    });
+
     window.addEventListener("popstate", (ev) => {
       if (document.getElementById("modalRoot").innerHTML) this.closeModal();
       if (document.getElementById("drawerRoot").innerHTML) this.toggleDrawer(false);
@@ -366,16 +456,35 @@ const app = {
 
   setToken(t) {
     this.token = t || "";
-    if (this.token) localStorage.setItem("ca_student_token", this.token);
-    else localStorage.removeItem("ca_student_token");
+    if (this.token) {
+      localStorage.setItem("ca_student_token", this.token);
+    } else {
+      localStorage.removeItem("ca_student_token");
+      this.clearLocalCache(false);
+    }
   },
 
   async loadConfig() {
     try {
-      this.config = await this.api("GET", "/api/public-config");
+      const cfg = await this.api("GET", "/api/public-config");
+      if (this.checkAppVersion(cfg.app_version)) return;
+      this.config = cfg;
+      try {
+        localStorage.setItem(CACHE_CFG_KEY, JSON.stringify(cfg));
+      } catch {
+        /* ignore */
+      }
     } catch (e) {
       console.warn("Config load error", e);
     }
+  },
+
+  ensureFirebaseReady() {
+    if (this.fbAuth && this.fbMod) return Promise.resolve();
+    if (!this.fbInitPromise) {
+      this.fbInitPromise = this.initFirebase();
+    }
+    return this.fbInitPromise;
   },
 
   async initFirebase() {
@@ -395,6 +504,7 @@ const app = {
     }
 
     try {
+      try { sessionStorage.removeItem("ca_fb_redirect"); } catch { /* ignore */ }
       const redirectResult = await this.fbMod.getRedirectResult(this.fbAuth);
       if (redirectResult && redirectResult.user) {
         const idToken = await redirectResult.user.getIdToken();
@@ -431,13 +541,13 @@ const app = {
       this.toast("Google Sign-In is waiting for Firebase keys in .env.", "info");
       return;
     }
-    if (this.fbInitPromise) await this.fbInitPromise;
-    if (!this.fbAuth || !this.fbMod) {
-      this.toast("Google Sign-In SDK could not load. Please check your connection.", "error");
-      return;
-    }
     this._googleSignInPending = true;
     try {
+      await this.ensureFirebaseReady();
+      if (!this.fbAuth || !this.fbMod) {
+        this.toast("Google Sign-In SDK could not load. Please check your connection.", "error");
+        return;
+      }
       const provider = new this.fbMod.GoogleAuthProvider();
       provider.setCustomParameters({ prompt: "select_account" });
       const result = await this.fbMod.signInWithPopup(this.fbAuth, provider);
@@ -445,6 +555,7 @@ const app = {
       await this.exchangeFirebaseToken(idToken);
     } catch (err) {
       if (err && (err.code === "auth/popup-blocked" || err.code === "auth/operation-not-supported-in-this-environment")) {
+        try { sessionStorage.setItem("ca_fb_redirect", "1"); } catch { /* ignore */ }
         const provider = new this.fbMod.GoogleAuthProvider();
         provider.setCustomParameters({ prompt: "select_account" });
         await this.fbMod.signInWithRedirect(this.fbAuth, provider);
@@ -457,20 +568,99 @@ const app = {
     }
   },
 
+  scheduleRefresh(delayMs = 350) {
+    if (this._refreshTimer) clearTimeout(this._refreshTimer);
+    const jitter = Math.floor(Math.random() * 250);
+    this._refreshTimer = setTimeout(() => {
+      this._refreshTimer = null;
+      this.refresh();
+    }, delayMs + jitter);
+  },
+
+  applyMarketDelta(market) {
+    if (!market || !market.id) return false;
+    const list = Array.isArray(this.state.markets) ? [...this.state.markets] : [];
+    const idx = list.findIndex(m => m.id === market.id);
+    if (idx >= 0) list[idx] = market;
+    else list.unshift(market);
+    this.state.markets = list;
+    this._lastStateSig = JSON.stringify(this.state);
+    this.saveStateToLocalCache(this.state);
+
+    if (this.view === "arena") {
+      this.renderArenaListOnly();
+    } else if (this.view === "home" && !this.isMainInputFocused()) {
+      this.renderHome(document.getElementById("appMain"));
+    }
+    if (this.openSlip && this.openSlip.marketId === market.id && document.getElementById("popupSimBox")) {
+      this.updateSlipPopupNumbers();
+    }
+    return true;
+  },
+
+  applyMatchDelta(match) {
+    if (!match || !match.id) return false;
+    const list = Array.isArray(this.state.matches) ? [...this.state.matches] : [];
+    const idx = list.findIndex(m => m.id === match.id);
+    if (idx >= 0) list[idx] = match;
+    else list.unshift(match);
+    const orderRank = { LIVE: 0, UPCOMING: 1, PAST: 2 };
+    list.sort((a, b) => (orderRank[a.status] ?? 2) - (orderRank[b.status] ?? 2));
+    this.state.matches = list;
+    this._lastStateSig = JSON.stringify(this.state);
+    this.saveStateToLocalCache(this.state);
+
+    if (this.view === "matches") {
+      this.renderMatchesListOnly();
+    } else if (this.view === "home" && !this.isMainInputFocused()) {
+      this.renderHome(document.getElementById("appMain"));
+    } else if (this.view === "arena") {
+      this.renderArenaListOnly();
+    }
+    return true;
+  },
+
   connectSSE() {
     if (this.es) this.es.close();
     try {
       this.es = new EventSource("/api/events");
-      const onEvt = () => this.refresh();
-      this.es.addEventListener("connected", () => {
+      this.es.addEventListener("connected", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          if (this.checkAppVersion(payload.app_version)) return;
+        } catch {
+          /* ignore */
+        }
         if (this.sseConnectedOnce) {
-          this.refresh();
+          this.scheduleRefresh(200);
         }
         this.sseConnectedOnce = true;
       });
-      this.es.addEventListener("market_update", onEvt);
-      this.es.addEventListener("match_update", onEvt);
-      this.es.addEventListener("leaderboard_update", onEvt);
+      this.es.addEventListener("market_update", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          if (payload.market && !payload.outcome && !payload.reversed && payload.user_id !== this.state.user?.id) {
+            this.applyMarketDelta(payload.market);
+            return;
+          }
+        } catch {
+          /* fallback to refresh */
+        }
+        this.scheduleRefresh(300);
+      });
+      this.es.addEventListener("match_update", (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || "{}");
+          if (payload.match) {
+            this.applyMatchDelta(payload.match);
+            return;
+          }
+        } catch {
+          /* fallback to refresh */
+        }
+        this.scheduleRefresh(350);
+      });
+      this.es.addEventListener("leaderboard_update", () => this.scheduleRefresh(700));
     } catch {
       /* fallback silent */
     }
@@ -510,10 +700,12 @@ const app = {
     const sentToken = this.token;
     try {
       const snap = await this.api("GET", "/api/state");
+      if (this.checkAppVersion(snap.app_version)) return;
       if (sentToken !== this.token || seq < this._appliedRefreshSeq) {
         return;
       }
       this._appliedRefreshSeq = seq;
+      this._lastSyncAt = Date.now();
       if (sentToken && !snap.user) {
         this.setToken("");
         this.knownPredStatus = null;
@@ -524,6 +716,7 @@ const app = {
       const changed = nextSig !== this._lastStateSig;
       this._lastStateSig = nextSig;
       this.state = snap;
+      this.saveStateToLocalCache(snap);
 
       if (snap.user) {
         this.notifySettledPredictions(snap.user_predictions);
